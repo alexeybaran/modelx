@@ -55,8 +55,10 @@ Enhancements
   non-empty sequence of distinct, hashable values (an empty domain raises
   :obj:`ValueError`, where a loop would give no total); a ``sum`` value
   cannot be a str, a list or a tuple; the declaration is not inherited by
-  derived Spaces nor copied by :meth:`~modelx.core.space.UserSpace.copy`;
-  only the current serializer version saves it. When the Space formula
+  derived Spaces, and :meth:`~modelx.core.space.UserSpace.copy` copies it
+  only when the copy has the domain and ``collect_outputs`` (a Cells the
+  source inherits is not copied); only the current serializer version
+  saves it. When the Space formula
   loses the parameter, or the domain or ``collect_outputs`` is deleted,
   ``collect()``, :func:`~modelx.write_model` and
   :func:`~modelx.export_model` raise an error until

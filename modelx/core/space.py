@@ -835,8 +835,10 @@ class UserSpace(BaseSpace, EditableParent):
                 section, a ``'sum'`` section or both, each a dict of names
                 to values. Omit it to keep an existing ``collect_outputs``.
 
-        The declaration belongs to this Space: a Space derived or copied
-        from it does not declare collect. :func:`~modelx.write_model`
+        The declaration belongs to this Space: a Space derived from it
+        does not declare collect. A copy made by :meth:`copy` declares the
+        same collect when the copy has the domain and ``collect_outputs``,
+        and does not declare collect otherwise. :func:`~modelx.write_model`
         saves the declaration, and :func:`~modelx.export_model` exports
         ``collect()``. If the Space formula loses the parameter, or the
         domain or ``collect_outputs`` is deleted, ``collect()``, writing

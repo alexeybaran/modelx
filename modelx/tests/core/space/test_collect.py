@@ -615,3 +615,64 @@ def test_edits_of_a_model_without_collect_never_read_a_declaration(monkeypatch):
     m.z = 3
     assert not reads
     m.close()
+
+
+def test_copy_declares_the_same_collect(model, tmp_path):
+    P = model.P
+    expected = P.collect()
+    Q = P.copy(model, 'Q')
+    assert Q._impl.collect_runner is not P._impl.collect_runner
+    assert model._impl.collect_spaces == {P._impl, Q._impl}
+    assert_same(Q.collect(), loop(Q))
+    assert Q.collect().sum.pv == expected.sum.pv
+    Q.rate = 0.05                                       # the copy is independent of its source
+    assert Q.collect().sum.pv != P.collect().sum.pv
+    assert P.collect() is expected
+
+    other = mx.new_model()
+    try:
+        parent = other.new_space('Parent')
+        R = P.copy(parent)                              # into a Space of another model
+        assert other._impl.collect_spaces == {R._impl}
+        assert R.collect().sum.pv == expected.sum.pv
+        mx.write_model(other, tmp_path / 'other')
+    finally:
+        other.close()
+    read = mx.read_model(tmp_path / 'other')
+    try:
+        assert read.Parent.P.collect().sum.pv == expected.sum.pv
+    finally:
+        read.close()
+
+
+def test_copy_of_a_reference_domain_and_of_a_nested_declaration():
+    m = mx.new_model()
+    try:
+        A = m.new_space('A')
+        B = A.new_space('B', formula=lambda k: None, refs={'keys': (1, 2, 3)})
+        B.set_collect(over={'k': 'keys'}, outputs=lambda: {'sum': {'v': k * 2.0}})
+        C = A.copy(m, 'C')                              # the declaration of a child Space
+        assert C.B.collect().sum.v == 12.0
+        C.B.keys = (1, 2)
+        assert C.B.collect().sum.v == 6.0 and A.B.collect().sum.v == 12.0
+    finally:
+        m.close()
+
+
+def test_copy_drops_a_declaration_that_does_not_fit_the_copy():
+    """copy() leaves out the Cells a Space inherits, so a declaration over one is not copied."""
+    m = mx.new_model()
+    try:
+        Base = m.new_space('Base')
+        Base.new_cells('ids', lambda: (1, 2))
+        P = m.new_space('P', formula=lambda i: None, bases=Base)
+        P.set_collect(over={'i': 'ids'}, outputs=lambda: {'sum': {'v': i * 1.0}})
+        assert P.collect().sum.v == 3.0
+        Q = P.copy(m, 'Q')
+        assert 'ids' not in Q.cells
+        assert not hasattr(Q, 'collect')
+        assert m._impl.collect_spaces == {P._impl}
+        D = m.new_space('D', bases=P)                   # a derived Space does not declare collect
+        assert not hasattr(D, 'collect')
+    finally:
+        m.close()

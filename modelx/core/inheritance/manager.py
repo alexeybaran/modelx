@@ -338,4 +338,16 @@ class SpaceManager:
             self._copy_space_recursively(
                 space, child, child.name, defined_only)
 
+        runner = source.collect_runner
+        if runner is not None:
+            # The declaration names its domain and parameter, which the copy
+            # has under the same names. It is copied only where it fits the
+            # copy: a domain or collect_outputs that the copy lacks, as an
+            # inherited Cells that copy() leaves out, would make it stale.
+            space.set_collect(runner.parameter, runner.domain)
+            try:
+                space.collect_runner.check()
+            except (TypeError, ValueError):
+                space.del_collect()
+
         return space
