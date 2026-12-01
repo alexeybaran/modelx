@@ -609,3 +609,31 @@ def test_a_repeated_read_of_the_same_domain_tuple_is_not_normalized(tmp_path, mo
     e.P.keys = [2, 4]                                        # not a tuple: normalized at every read
     assert e.P.collect() is r and e.P.collect() is r and len(calls) == 6
     m.close()
+
+
+def test_reassigned_domain_does_not_clear_dependents_of_an_export(tmp_path, monkeypatch):
+    """The documented contract of an export (export_model): no dependency tracking.
+
+    Live modelx clears ``collect()`` and the Cells that read it when the domain Reference is
+    reassigned. In an export, ``collect()`` follows the domain it reads, a Cells that read an
+    earlier result keeps it, and a new model instance calculates with the inputs assigned to it.
+    """
+    m = mx.new_model()
+    P = m.new_space('P', formula=lambda i: None, refs={'keys': (2, 4)})
+    P.set_collect(over={'i': 'keys'}, outputs=lambda: {'sum': {'v': i * 1.0}})
+    S = m.new_space('S', refs={'P': P})
+    S.new_cells('total', lambda: P.collect().sum.v)
+    assert S.total() == 6.0
+    P.keys = (2, 4, 5)
+    assert S.total() == 11.0                                 # live: cleared
+    P.keys = (2, 4)
+    e = export(m, tmp_path, monkeypatch)
+    m.close()
+    assert e.S.total() == 6.0
+    e.P.keys = (2, 4, 5)
+    assert e.P.collect().sum.v == 11.0                       # collect() follows the domain
+    assert e.S.total() == 6.0                                # its dependent is not cleared
+    fresh = type(e)()
+    fresh.P.keys = (2, 4, 5)
+    assert fresh.S.total() == 11.0                           # a new instance with the new input
+    assert e.S.total() == 6.0

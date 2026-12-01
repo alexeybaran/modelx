@@ -1476,6 +1476,15 @@ def export_model(model, path, use_slots=True, locked_spaces=None):
       Users should ensure that such Cells are called using ``()``
       in the original model's formulas.
 
+    * The exported model does not track dependencies. Assigning a
+      Reference of a Space after values are calculated does not clear the
+      cached values that depend on it, as modelx does. This includes the
+      domain of a declared ``collect()``: ``collect()`` itself returns
+      the result for the domain it reads, because its results are cached
+      per domain, but a Cells that has read an earlier result keeps it.
+      To calculate with other inputs, assign them on a new instance of the
+      model class, ``type(mx_model)()``, before calculating.
+
     **__slots__**
 
     The generated Space classes declare ``__slots__`` by default. This makes
