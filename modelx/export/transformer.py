@@ -253,6 +253,24 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
         else:   # names between from and import, True, False, None
             return False
 
+    def is_keyword_name(self, node: cst.Name):
+        """Return whether ``node`` is the keyword of a keyword argument
+
+        The name in ``f(x, rtol=rtol)`` before ``=``, or in a class pattern
+        ``case P(rtol=0)``, names a parameter or an attribute of the callee and
+        is not a reference to anything in the formula's scope. symtable has no
+        entry for it, so where the same name is also read as a global in the
+        formula it would be found as that global and qualified, giving
+        ``f(x, self.rtol=self.rtol)``, which does not compile.
+        """
+        parent = self.get_metadata(ParentNodeProvider, node, None)
+        if isinstance(parent, cst.Arg):
+            return parent.keyword is node
+        elif isinstance(parent, cst.MatchKeywordElement):
+            return parent.key is node
+        else:
+            return False
+
     def should_redirect(self, node: cst.BaseExpression):
         if m.matches(node, m.Name()):
             if self.should_replace(node) and node.value in self.cells:
@@ -323,6 +341,8 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
             return updated_node
         elif self.attr_stack and self.attr_stack[-1] == original_node:
             # Do nothing if node is an attribute of another name
+            return updated_node
+        elif self.is_keyword_name(original_node):
             return updated_node
         elif self.should_replace(original_node):
             return cst.Attribute(value=cst.Name('self'), attr=updated_node)

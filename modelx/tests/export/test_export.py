@@ -691,3 +691,62 @@ def test_plain_name_after_genexp(comprehension_scopes):
         return [sum(self.b(t) for t in range(y)) for y in ys], self.c(1)
     """)
     assert nomx.Space1.bare_after_genexp() == m.Space1.bare_after_genexp()
+
+
+def test_keyword_named_like_member(tmp_path):
+    """A keyword argument named like a Space member keeps its bare name
+
+    Only the value of ``rel_tol=rel_tol`` refers to the Reference. Qualifying
+    the keyword as well gave ``self.rel_tol=self.rel_tol``, a SyntaxError on
+    import of the exported package. The same holds for a keyword named like a
+    Cells and for the keyword of a class pattern.
+    """
+    import math
+    m = mx.new_model()
+    s = m.new_space("Space1")
+    s.math = math
+    s.rel_tol = 0.2
+    s.imag = 10.0
+
+    @mx.defcells(space=s)
+    def abs_tol():
+        return 0.5
+
+    @mx.defcells(space=s)
+    def by_reference():
+        return math.isclose(1.0, 1.1, rel_tol=rel_tol)
+
+    @mx.defcells(space=s)
+    def by_cells():
+        return math.isclose(1.0, 1.4, rel_tol=0.0, abs_tol=abs_tol())
+
+    @mx.defcells(space=s)
+    def by_pattern(x):
+        match x:
+            case complex(imag=v):
+                return v + imag
+            case _:
+                return imag
+
+    try:
+        m.export(tmp_path / 'KwName_nomx')
+        sys.path.insert(0, str(tmp_path))
+        from KwName_nomx import mx_model as nomx
+
+        assert _formula_source(nomx, 'by_reference') == dedent("""\
+        def _f_by_reference(self):
+            return self.math.isclose(1.0, 1.1, rel_tol=self.rel_tol)
+        """)
+        assert _formula_source(nomx, 'by_cells') == dedent("""\
+        def _f_by_cells(self):
+            return self.math.isclose(1.0, 1.4, rel_tol=0.0, abs_tol=self.abs_tol())
+        """)
+        assert 'case complex(imag=v):' in _formula_source(nomx, 'by_pattern')
+
+        assert nomx.Space1.by_reference() is m.Space1.by_reference() is True
+        assert nomx.Space1.by_cells() is m.Space1.by_cells() is True
+        assert nomx.Space1.by_pattern(2j) == m.Space1.by_pattern(2j) == 12.0
+        assert nomx.Space1.by_pattern(1) == m.Space1.by_pattern(1) == 10.0
+    finally:
+        sys.path.pop(0)
+        m.close()
