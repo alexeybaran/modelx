@@ -750,3 +750,48 @@ def test_keyword_named_like_member(tmp_path):
     finally:
         sys.path.pop(0)
         m.close()
+
+
+def test_single_param_tuple_subscript(tmp_path):
+    """A tuple subscript of a single-parameter Space is its arguments
+
+    In modelx ``s[(k,)]`` is ``s[k]``, as ``s[k,]`` is in Python, and a tuple
+    argument is subscripted as ``s[(t,)]``. The export used to pass the
+    subscript as the argument, so ``s[(k,)]`` bound the parameter to the tuple.
+    """
+    m = mx.new_model()
+    p = m.new_space("P", formula=lambda x: None)
+    p.new_cells("v", lambda: x)
+    q = m.new_space("Q", formula=lambda x=2: None)
+    q.new_cells("v", lambda: x)
+    s = m.new_space("S")
+    s.P = p
+    s.new_cells("w", lambda: P[(3,)].v())
+
+    def check(model):
+        P, Q = model.P, model.Q
+        assert P[(3,)].v() == 3
+        assert P[(3,)] is P[3]
+        assert P[((1, 2),)].v() == (1, 2)
+        assert P[((1, 2),)] is P((1, 2))
+        assert Q[(3,)].v() == 3
+        assert Q[(3,)] is Q[3]
+        assert Q[()].v() == 2
+        assert model.S.w() == 3
+        with pytest.raises(KeyError):
+            del P[(1, 2)]
+        del P[(3,)]
+        del P[((1, 2),)]
+        with pytest.raises(KeyError):
+            del P[3]
+        del Q[(3,)]
+
+    try:
+        m.export(tmp_path / 'TupleKey_nomx')
+        sys.path.insert(0, str(tmp_path))
+        from TupleKey_nomx import mx_model as nomx
+        check(m)
+        check(nomx)
+    finally:
+        sys.path.pop(0)
+        m.close()

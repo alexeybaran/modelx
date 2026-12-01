@@ -929,11 +929,6 @@ class SpaceTranslator(ParentTranslator):
     # Lock shared by the locked Spaces
     self.{LOCK_ATTR} = self._model.{LOCK_ATTR}""").format(LOCK_ATTR=LOCK_ATTR)
 
-    getitem_asis = textwrap.dedent("""\
-    def __getitem__(self, item):
-        return self.__call__(item)
-    """)
-
     getitem_unpack = textwrap.dedent("""\
     def __getitem__(self, item):
         return self.__call__(*item)
@@ -949,6 +944,18 @@ class SpaceTranslator(ParentTranslator):
 
     delitem_asis = textwrap.dedent("""\
     def __delitem__(self, item):
+        del self._mx_itemspaces[item]
+    """)
+
+    # The key of a single-parameter Space is the argument itself, while a
+    # subscript passes a tuple as the arguments, as in modelx: ``del s[(k,)]``
+    # deletes the item ``s[k]`` and ``del s[(a, b)]`` matches no item.
+    delitem_single = textwrap.dedent("""\
+    def __delitem__(self, item):
+        if item.__class__ is tuple:
+            if len(item) != 1:
+                raise KeyError(item)
+            item = item[0]
         del self._mx_itemspaces[item]
     """)
 
@@ -1145,10 +1152,10 @@ class SpaceTranslator(ParentTranslator):
                 '_mx_copy_params', '_mx_assign_params',
                 '__call__', '__getitem__', '__delitem__'])
 
-            # How to pass args from __getitem__ to __call__
-            if len(attrs.params) == len(attrs.required_params) == 1:
-                getitem = self.getitem_asis
-            elif len(attrs.required_params) > 1:
+            # How to pass args from __getitem__ to __call__. As in modelx,
+            # a tuple subscript is the arguments, even for a single
+            # parameter: s[(k,)] is s[k].
+            if len(attrs.required_params) > 1:
                 getitem = self.getitem_unpack
             else:
                 getitem = self.getitem_select
@@ -1220,7 +1227,10 @@ class SpaceTranslator(ParentTranslator):
                         '_mx_c' if name == runner.parameter else name
                         for name in attrs.params),
                     other_args=other_args)
-            delitem = self.delitem_asis
+            if len(attrs.params) == 1:
+                delitem = self.delitem_single
+            else:
+                delitem = self.delitem_asis
         else:
             itemspace_dict = ''
             itemspace_methods = ''
