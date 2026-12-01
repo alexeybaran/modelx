@@ -795,3 +795,40 @@ def test_single_param_tuple_subscript(tmp_path):
     finally:
         sys.path.pop(0)
         m.close()
+
+
+@pytest.mark.filterwarnings("ignore:Cannot retrieve source code")
+@pytest.mark.parametrize("target", ['cells', 'collect_outputs', 'space_formula'])
+def test_formula_without_source_raises(tmp_path, target):
+    """A formula whose source code could not be retrieved stops the export
+
+    modelx evaluates a function defined by ``exec()``, but the exporter
+    translates source code, and used to fail with an AttributeError from
+    deep inside the translation.
+    """
+    ns = {}
+    exec("def f(i):\n    return None\n"
+         "def g():\n    return 2.0\n"
+         "def outs():\n    return {'sum': {'v': v()}}\n", ns)
+    m = mx.new_model()
+    try:
+        p = m.new_space('P', formula=ns['f'] if target == 'space_formula'
+                        else (lambda i: None))
+        p.keys = (1, 2)
+        p.new_cells('v', lambda: i * 1.0)
+        if target == 'cells':
+            p.new_cells('g', ns['g'])
+            assert p.g() == 2.0
+            what = 'the Cells %s.P.g' % m.name
+        elif target == 'collect_outputs':
+            p.set_collect(over={'i': 'keys'}, outputs=ns['outs'])
+            assert p.collect().sum.v == 3.0
+            what = 'the Cells %s.P.collect_outputs' % m.name
+        else:
+            assert p[1].v() == 1.0
+            what = 'the formula of the Space %s.P' % m.name
+        with pytest.raises(ValueError, match='^' + what + ' cannot be exported'):
+            m.export(tmp_path / 'NoSource_nomx')
+        assert not (tmp_path / 'NoSource_nomx').exists()
+    finally:
+        m.close()

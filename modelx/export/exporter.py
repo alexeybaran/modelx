@@ -325,7 +325,34 @@ class Exporter:
             for child in parent.spaces.values():
                 que.append(child)
 
+    def check_sources(self):
+        """Raise if the source code of a formula cannot be exported.
+
+        The exporter translates the source of each formula. A function
+        whose source cannot be retrieved, such as one defined by
+        ``exec()``, gives a formula without source, which modelx itself
+        can still evaluate.
+        """
+        for space in self.gen_parents():
+            if space is self.model:
+                continue
+            formulas = [('the Cells ' + cells.fullname, cells.formula)
+                        for cells in space.cells.values()]
+            if space.formula is not None:
+                formulas.append(('the formula of the Space ' + space.fullname,
+                                 space.formula))
+            for what, formula in formulas:
+                if formula.source is None:
+                    raise ValueError(
+                        "%s cannot be exported: the source code of its "
+                        "formula could not be retrieved when it was set, as "
+                        "for a function defined by exec(). Set the formula "
+                        "again from a function whose source Python can "
+                        "retrieve, such as one defined in a module file."
+                        % what)
+
     def export(self):
+        self.check_sources()
         collect_spaces = self.model._impl.collect_spaces
         for space in collect_spaces:
             space.collect_runner.check()
