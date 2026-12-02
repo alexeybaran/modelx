@@ -113,6 +113,10 @@ What modelx guarantees
   and that result is stored. Nothing is stored when the hook raises.
 * An ItemSpace has no ``collect``: reading it raises
   :obj:`AttributeError`, as in live modelx.
+* While ``collect()`` evaluates its private items, a cached call of a
+  Space outside them that takes one of them, or one of their Cells, as
+  an argument raises :obj:`RuntimeError`, as in live modelx. Items built
+  by a hook are not recorded, so the check does not cover them.
 
 When the hook is absent or unknown
 ----------------------------------

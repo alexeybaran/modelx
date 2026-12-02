@@ -51,6 +51,14 @@ Enhancements
   model has ``collect()`` too, and a compiler can take over its
   evaluation through the hook described in :ref:`collect-hook`.
 
+  A formula of a temporary item can release an item of a child Space
+  of that item with ``del Child[key]``: for example, a path's solve
+  deletes each trial ``Trial[b]`` once its result is read, and keeps one
+  trial at a time. Reading ``Child[key]`` again makes it again. A formula
+  still cannot delete the items of other Spaces. A cached formula outside
+  the temporary item cannot take it as an argument; an exported model
+  raises the same error, and releases a deleted item at once.
+
   Limits: one parameter is collected over; the domain must be a
   non-empty sequence of distinct, hashable values (an empty domain raises
   :obj:`ValueError`, where a loop would give no total); a ``sum`` value
