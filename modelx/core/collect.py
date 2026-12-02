@@ -414,16 +414,17 @@ class CollectRunner(NodeFactoryImpl):
         if owner is None:
             caller = (self, key)
             nodes, refs, bases = set(), set(), set()
+            names_by_code = {}
             direct_parent = space
         else:
             # The collect of a private item: its items work for the durable
             # node that the item works for, and are released with the item.
             caller, nodes, refs, bases = owner.caller, owner.nodes, owner.refs, owner.bases
+            names_by_code = owner.names_by_code     # formulas analyzed once per run
             direct_parent = owner.spaces.get(space)
         signature = space.formula.signature
         values = dict(zip(self.formula.parameters, key))
         accumulator = Accumulator()
-        names_by_code = {}
         rolledback = executor.rolledback
         for coordinate in normalize_domain(self.domain_value()):
             values[self.parameter] = coordinate

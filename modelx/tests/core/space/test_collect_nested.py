@@ -182,6 +182,20 @@ def test_inner_items_results_and_outer_items_are_released(model):
     assert not model.Path.Trial.itemspaces
 
 
+def test_inner_formulas_are_analyzed_once_per_outer_collect(model, monkeypatch):
+    from modelx.core.binding.boundfunc import AlteredFunction
+    codes = []
+    original = AlteredFunction._extract_globals
+
+    def extract(function, code):
+        codes.append(code)
+        return original(function, code)
+
+    monkeypatch.setattr(AlteredFunction, '_extract_globals', extract)
+    model.Path.collect()
+    assert len(codes) == len(set(codes))
+
+
 def test_durable_result_records_the_inner_dependencies(model):
     model.Path.collect()
     runner = model.Path._impl.collect_runner
