@@ -135,27 +135,25 @@ class DynamicSpaceImpl(BaseSpaceImpl):
                 self._dynbase_refs,
                 self.model._global_refs)
 
-    def _init_dynbaserefs(self, counterpart=None):
+    def _init_dynbaserefs(self):
         # Populate _dynbase_refs creating relative reference within
         # the dynamic space tree.
         # Called from ItemSpaceParent.__init__ at last.
-        # ``counterpart`` is the Space in the parent's tree that this one
-        # copies, for an ItemSpace of a child Space in an ItemSpace. A
-        # relative Reference outside this tree takes the binding it has
-        # there, so that P names the enclosing ItemSpace Path[k] in
-        # Path[k].Trial[b] as in Path[k].Trial, as exported models do.
+        # In an ItemSpace of a child Space in an ItemSpace, such as
+        # Path[k].Trial[b], a relative Reference outside this tree names
+        # the matching object of the enclosing ItemSpace whose tree holds
+        # its target: P names Path[k] in Path[k].Trial[b] as in
+        # Path[k].Trial, as exported models do.
         for name, ref in self._dynbase.own_refs.items():
-            if counterpart is not None and self._is_outside_root(ref):
-                value = counterpart._dynbase_refs.get(name)
+            if self._is_outside_root(ref):
+                value = self._resolve_in_enclosing(ref)
                 if value is not None:
                     self._dynbase_refs[name] = value
                     continue
             self._dynbase_refs[name] = self.wrap_impl(ref)
 
         for space in self.named_spaces.values():
-            space._init_dynbaserefs(
-                counterpart.named_spaces.get(space.name)
-                if counterpart is not None else None)
+            space._init_dynbaserefs()
 
     def _is_outside_root(self, value):
         interface = value.interface
@@ -165,6 +163,21 @@ class DynamicSpaceImpl(BaseSpaceImpl):
             root = self.rootspace._dynbase.idstr
             return not (root == impl or root == impl[:len(root)])
         return False
+
+    def _resolve_in_enclosing(self, value):
+        """The object of an enclosing ItemSpace that a relative Reference
+        names, by its target, or None outside every enclosing tree."""
+        impl = value.interface._impl.idstr
+        space = self.rootspace.parent
+        while space.is_dynamic():
+            root = space.rootspace
+            idstr = root._dynbase.idstr
+            if impl == idstr:
+                return root
+            if impl.startswith(idstr + '.'):
+                return root.get_impl_from_name(impl[len(idstr) + 1:])
+            space = root.parent
+        return None
 
     def wrap_impl(self, value):
 
@@ -339,7 +352,7 @@ class ItemSpaceImpl(DynamicSpaceImpl):
         )
         self._bind_args(self.arguments)
         self._init_child_spaces(self)
-        self._init_dynbaserefs(parent if parent.is_dynamic() else None)
+        self._init_dynbaserefs()
         self.tree_dynbases = tuple(self._iter_tree_dynbases(self))
 
     def _init_root(self, parent):

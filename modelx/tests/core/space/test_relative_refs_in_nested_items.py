@@ -62,3 +62,23 @@ def test_a_reference_into_the_items_own_tree_is_unchanged():
     assert Path[1].Trial[2].x() == 6
     assert Path[1].Trial[2].S is Path[1].Trial[2].Sub
     m.close()
+
+
+def test_an_item_on_another_base_resolves_its_own_references():
+    # Review F2 (B2): the binding was looked up by name in Path[k].Trial, so
+    # an item built on Alt took Trial's P (Path[1]) instead of Alt's P
+    # (Path[1].Other).
+    m = mx.new_model()
+    Path = m.new_space('Path', formula='lambda k: None')
+    Other = Path.new_space('Other')
+    Other.new_cells('who', 'lambda: "Other %s" % k')
+    Path.new_cells('who', 'lambda: "Path %s" % k')
+    Alt = Path.new_space('Alt', refs={'P': Other})
+    Alt.new_cells('who', 'lambda: P.who()')
+    Trial = Path.new_space('Trial', formula="lambda b: {'base': AltS}", refs={'P': Path})
+    Trial.set_ref('AltS', Alt, refmode='absolute')
+    Trial.new_cells('who', 'lambda: P.who()')
+    assert m.Path[1].Alt.who() == 'Other 1'
+    assert m.Path[1].Trial[0].who() == 'Other 1'
+    assert m.Path[1].Trial[0]._impl._dynbase_refs['P'] is m.Path[1].Other._impl
+    m.close()
