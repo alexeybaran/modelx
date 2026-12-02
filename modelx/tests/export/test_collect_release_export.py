@@ -1,4 +1,4 @@
-"""Exported models: releasing deleted items."""
+"""Exported models: releasing items and refusing private items as arguments."""
 import gc
 import importlib
 import itertools
@@ -7,6 +7,7 @@ import weakref
 import pytest
 
 import modelx as mx
+from modelx.export import _mx_sys
 
 _counter = itertools.count()
 _alive = []
@@ -106,3 +107,27 @@ def test_a_deleted_item_is_released_without_the_cycle_collector(model, tmp_path,
     assert trial.resid() == 19.0
     del e.Path[2]
     assert item._parent is None and not item._mx_spaces and not item._mx_itemspaces
+
+
+@pytest.mark.parametrize('cells', ['pass_to_collect', 'pass_to_cells', 'pass_to_itemspace'])
+def test_a_private_item_cannot_be_a_cached_argument(model, tmp_path, monkeypatch, cells):
+    model.Path.collect_outputs.formula = 'lambda: {"individual": {"s": %s()}}' % cells
+    with pytest.raises(mx.core.errors.FormulaError,
+                       match='cannot take a temporary Collect ItemSpace argument'):
+        model.Path.collect()
+    e = export(model, tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError,
+                       match='cannot take a temporary Collect ItemSpace argument'):
+        e.Path.collect()
+    assert not e.Q._mx_collect_cache and not e.R._v_f and not e.O._mx_itemspaces
+    assert not _mx_sys._PRIVATE_ROOTS
+    # Direct items are accepted as before
+    assert e.R.f(e.Path[2]) == 20.0
+
+
+def test_a_private_item_can_be_an_argument_of_its_own_cells(model, tmp_path, monkeypatch):
+    model.Path.collect_outputs.formula = 'lambda: {"individual": {"s": pass_to_own_cells()}}'
+    live = {k: v.s for k, v in model.Path.collect().individual.items()}
+    e = export(model, tmp_path, monkeypatch)
+    assert {k: v.s for k, v in e.Path.collect().individual.items()} == live
+    assert not _mx_sys._PRIVATE_ROOTS

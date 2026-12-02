@@ -335,7 +335,7 @@ def _collect_once(space, coords, item, cache, key, workers):
 
 
 def _evaluate_collect(space, coords, item, workers, model_lock, parallel, flight):
-    from ._mx_sys import BaseMxObject, release_collect_item
+    from ._mx_sys import BaseMxObject, release_collect_item, _PRIVATE_ROOTS
 
     guard_factory = model_lock is not None and (
         getattr(space, '_mx_lock', None) is model_lock
@@ -348,6 +348,7 @@ def _evaluate_collect(space, coords, item, workers, model_lock, parallel, flight
         else:
             root = item(coordinate)
         try:
+            _PRIVATE_ROOTS.add(id(root))
             if parallel and model_lock is not None:
                 private_lock = None
                 # References can still point to public Spaces. Only members

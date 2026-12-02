@@ -813,7 +813,7 @@ class SpaceTranslator(ParentTranslator):
         if {idx_args} in self._v_{name}:
             return self._v_{name}[{idx_args}]
         else:
-            val = self._f_{name}({args})
+            {guard}val = self._f_{name}({args})
             self._v_{name}[{idx_args}] = val
             return val
 
@@ -843,7 +843,7 @@ class SpaceTranslator(ParentTranslator):
         with self._mx_lock:
             if {idx_args} in self._v_{name}:
                 return self._v_{name}[{idx_args}]
-            val = self._f_{name}({args})
+            {guard}val = self._f_{name}({args})
             self._v_{name}[{idx_args}] = val
             return val
 
@@ -862,7 +862,7 @@ class SpaceTranslator(ParentTranslator):
         if _mx_key in self._mx_itemspaces:
             return self._mx_itemspaces[_mx_key]
         else:
-            _mx_base = self
+            {guard}_mx_base = self
             _mx_root = _mx_base.__class__(self)
             for _mx_s, _mx_b in zip(_mx_root._mx_walk(), _mx_base._mx_walk()):
                 _mx_s._mx_copy_refs(_mx_b, _mx_base)
@@ -899,7 +899,7 @@ class SpaceTranslator(ParentTranslator):
             _mx_root = self._mx_itemspaces.get(_mx_key)
             if _mx_root is not None:
                 return _mx_root
-            _mx_base = self
+            {guard}_mx_base = self
             _mx_root = _mx_base.__class__(self)
             for _mx_s, _mx_b in zip(_mx_root._mx_walk(), _mx_base._mx_walk()):
                 _mx_s._mx_copy_refs(_mx_b, _mx_base)
@@ -985,6 +985,15 @@ class SpaceTranslator(ParentTranslator):
             item = item[0]
         del self._mx_itemspaces[item]
     """)
+
+    @staticmethod
+    def private_guard(space, args):
+        """On a cache miss, refuse a temporary Collect ItemSpace argument,
+        as modelx does. Only models that declare collect have one."""
+        if not space._impl.model.collect_spaces or not args:
+            return ''
+        return ('_mx_sys._PRIVATE_ROOTS and _mx_sys.check_private_args(self, (%s,))\n'
+                % args) + ' ' * 8
 
     def __init__(self, parent: BaseParent, io_manager: DataManager,
                  use_slots: bool = True, locked_spaces=frozenset(), inputs=None):
@@ -1141,7 +1150,8 @@ class SpaceTranslator(ParentTranslator):
                     name=func.name,
                     params=func.param_str,
                     args=func.arg_str,
-                    idx_args=func.key_str
+                    idx_args=func.key_str,
+                    guard=self.private_guard(space, func.arg_str)
                 ))
             else:
                 value_attr = "_v_" + func.name
@@ -1190,6 +1200,7 @@ class SpaceTranslator(ParentTranslator):
             itemspace_methods = (
                 self.itemspace_methods_locked if locked
                 else self.itemspace_methods).format(
+                guard=self.private_guard(space, attrs.arg_str),
                 args=attrs.arg_str,
                 params=attrs.param_str,
                 idx_args=attrs.key_str,

@@ -126,8 +126,44 @@ COLLECT_HOOK_VERSIONS = (1,)
 _SAME_DOMAIN = object()
 
 
+# id() of the private ItemSpaces that collect() is evaluating
+_PRIVATE_ROOTS = set()
+
+
+def _is_private(space):
+    roots = space._mx_roots
+    for root in roots:
+        if id(root) in _PRIVATE_ROOTS:
+            return True
+    return False
+
+
+def check_private_args(callee, args):
+    """Refuse a private collect item as an argument of a public cached call.
+
+    As in modelx: the cache would keep the item alive, and the value could
+    depend on it after it is released. Called on a cache miss only, while
+    collect() evaluates private items.
+    """
+    pending = list(args)
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if kind is tuple or kind is frozenset:
+            pending.extend(value)
+            continue
+        if isinstance(value, MethodType):
+            value = value.__self__
+        if isinstance(value, BaseSpace) and _is_private(value):
+            if not (isinstance(callee, BaseSpace) and _is_private(callee)):
+                raise RuntimeError(
+                    'A cached external formula cannot take a temporary '
+                    'Collect ItemSpace argument')
+
+
 def release_collect_item(item):
     """Break the links that keep a private ItemSpace tree alive."""
+    _PRIVATE_ROOTS.discard(id(item))
     pending = [item]
     owned = set()
     candidates = []
@@ -188,6 +224,8 @@ def collect_from_space(space, domain, item, args, cache):
             cache[same] = (domain, result)
         return result
 
+    if _PRIVATE_ROOTS:
+        check_private_args(space, args)
     cls = type(space)
     hook = getattr(cls, '_mx_collect_hook', None)
     if hook is not None:
@@ -217,6 +255,7 @@ def collect_from_space(space, domain, item, args, cache):
         for coordinate in coords:
             root = item(coordinate)
             try:
+                _PRIVATE_ROOTS.add(id(root))
                 outputs = prepare_output(root.collect_outputs(), (BaseMxObject,))
             finally:
                 release_collect_item(root)
