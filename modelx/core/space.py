@@ -2454,13 +2454,13 @@ class UserSpaceImpl(*_user_space_impl_base):
 
     def set_formula(self, formula):
         super().set_formula(formula)
-        # The edit pipeline does not see a Space formula. Collect results
-        # whose private items were made with it are cleared here.
-        self.model.itemspacemgr.invalidate_collect(self)
+        # The edit pipeline does not see a Space formula. The Direct
+        # ItemSpaces and the collect results made with it are cleared here.
+        self.model.itemspacemgr.invalidate_space_formula(self)
 
     def del_formula(self):
         super().del_formula()
-        self.model.itemspacemgr.invalidate_collect(self)
+        self.model.itemspacemgr.invalidate_space_formula(self)
 
     def del_all_itemspaces(self):
         if self in self.model.collect_spaces:

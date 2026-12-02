@@ -488,14 +488,9 @@ class BoundCollectRunner(CollectRunner):
             if space not in frame.spaces or current is None or not frame.encloses(current):
                 raise RuntimeError(
                     'A cached external formula cannot read a temporary Collect ItemSpace')
-        declaration = self._declaration
-        declaration.check()
-        if space.formula is not declaration.space.formula:
-            raise ValueError(
-                "%s was made before the formula of %s changed; delete the "
-                "ItemSpace it belongs to and read it again" % (
-                    space.get_repr(fullname=True, add_params=False),
-                    declaration.space.get_repr(fullname=True)))
+        # A Space formula edit clears the Direct ItemSpaces made with it, so
+        # the Space has its base's formula.
+        self._declaration.check()
 
     def domain_value(self):
         space = self.space

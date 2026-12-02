@@ -114,6 +114,19 @@ class ItemSpaceManager:
                 yield runner
             yield from list(runner.bound)
 
+    def invalidate_space_formula(self, space):
+        """Clear what a new Space formula of ``space`` makes stale.
+
+        A Space formula changes outside the edit pipeline. The Direct
+        ItemSpaces whose trees were built on ``space`` (Path[k], whose
+        child Path[k].Trial copies the formula of Trial) are cleared, as an
+        edit of a Cells formula of ``space`` clears them, and so are the
+        collect results that ran ``space``.
+        """
+        if getattr(space, '_dynamic_subs', None):
+            self.invalidate(_FormulaEdit(space))
+        self.invalidate_collect(space)
+
     def invalidate_collect(self, space):
         """Clear the durable collect results that ran ``space``.
 
@@ -200,3 +213,12 @@ class ItemSpaceManager:
                 else []
             )
         return mro_cache[idstr]
+
+
+class _FormulaEdit:
+    """The ChangeSet of a Space formula edit: one dirty base."""
+
+    def __init__(self, space):
+        self.dirty_containers = {}
+        self.dirty_spaces = {}
+        self.dirty_bases = {space.idstr: space}

@@ -335,13 +335,10 @@ def test_a_static_child_space_collects_in_its_parents_formulas():
     m.close()
 
 
-def test_a_stale_durable_item_raises_until_deleted(model):
+def test_a_space_formula_edit_clears_the_direct_items_made_with_it(model):
     Path = model.Path
     assert Path[2].Trial.collect(1.0).sum.v == hand_collect(2, 1.0)
     Path.Trial.formula = _trial_formula5
-    with pytest.raises(ValueError, match='made before the formula of'):
-        Path[2].Trial.collect(1.0)
-    del Path[2]
     assert Path[2].Trial.collect(1.0).sum.v == hand_collect(2, 1.0) + 5.0 * len(JS)
 
 
@@ -476,12 +473,6 @@ def test_every_edit_invalidates_what_ran_the_child_space(edit, target):
     fresh = build()
     EDITS[edit](fresh)
     want = outcome(fresh, read)
-    if (edit == 'trial_space_formula' and target == 'durable'):
-        # Path[2] keeps the Trial formula it was made with (modelx does not
-        # update a Direct ItemSpace on a Space formula edit): its collect raises.
-        assert got is FormulaError
-        del m.Path[2]
-        got = outcome(m, read)
     assert got == want, (got, want)
     if edit not in ('outer_domain',) and not (
             target == 'durable' and edit == 'outer_domain'):
