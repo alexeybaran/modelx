@@ -447,6 +447,10 @@ class ErrorStack(deque):
 
         for frame in tbexc.stack:
             if mxdir in frame.filename and frame.name == "on_eval_formula":
+                if self.on_eval_flag:
+                    # The previous node, such as a collect() node, runs no
+                    # formula of its own: it has no line.
+                    self.append((rolledback.pop(), 0, None))
                 self.on_eval_flag = True
             elif not mxdir in frame.filename and self.on_eval_flag:
                 node = rolledback.pop()

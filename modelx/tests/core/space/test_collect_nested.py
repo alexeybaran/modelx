@@ -618,3 +618,51 @@ def test_collect_of_a_private_space_cannot_be_a_cached_argument(model):
     model.Path.solve.formula = _solve
     model.Path.collect()
     assert not private_impls()
+
+
+def _tb_outputs():
+    x = 0
+    return {'sum': {'v': v()}}
+
+
+def _tb_v():
+    a = 1
+    return w() + a
+
+
+def _tb_w():
+    a = 1
+    c = 3
+    return 1 / j
+
+
+def _tb_solve():
+    z = 0
+    return Trial.collect(1.0).sum.v
+
+
+def _tb_path_outputs():
+    return {'sum': {'s': solve()}}
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_tracebacks_give_each_formula_its_own_line(nested):
+    # Review F9 (C4): each collect() node took the line of the formula below
+    # it, one formula per collect level.
+    m = mx.new_model()
+    if nested:
+        Path = m.new_space('Path', formula='lambda k: None', refs={'ks': (1,)})
+        Path.new_cells('solve', _tb_solve)
+        Path.set_collect(over={'k': 'ks'}, outputs=_tb_path_outputs)
+        T = Path.new_space('Trial', formula='lambda b, j: None', refs={'js': (0, 1)})
+        expected = [0, 2, 3, 0, 3, 3, 4]
+    else:
+        T = m.new_space('T1', formula='lambda j: None', refs={'js': (0, 1)})
+        expected = [0, 3, 3, 4]
+    T.new_cells('v', _tb_v)
+    T.new_cells('w', _tb_w)
+    T.set_collect(over={'j': 'js'}, outputs=_tb_outputs)
+    with pytest.raises(FormulaError, match='ZeroDivisionError'):
+        (m.Path if nested else m.T1).collect()
+    assert [line for _, line in mx.get_traceback()] == expected
+    m.close()
