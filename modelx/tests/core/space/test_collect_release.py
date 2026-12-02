@@ -247,3 +247,23 @@ def test_a_held_cells_of_a_released_item_cannot_be_called(model):
     model.Path.solve.formula = _solve
     model.Path.collect()
     assert not private_impls()
+
+
+def _count_trials():
+    from modelx.core.dynamic import ItemSpaceImpl
+    gc.collect()
+    return sum(1 for o in gc.get_objects()
+               if isinstance(o, ItemSpaceImpl) and o._dynbase.name == 'Trial')
+
+
+def test_released_items_are_freed_before_the_collect_item_ends(model):
+    # Review F6 (A2): the frame's record of analyzed formulas kept every
+    # released item alive until the collect item ended.
+    model.Path.count_trials = _count_trials
+    model.Path.solve.formula = """def solve():
+    for bb in range(50):
+        Trial[bb].resid()
+        del Trial[bb]
+    return float(count_trials())"""
+    r = model.Path.collect()
+    assert [v.s for v in r.individual.values()] == [0.0, 0.0, 0.0]

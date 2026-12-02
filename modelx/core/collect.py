@@ -238,6 +238,10 @@ class _CollectFrame:
         """
         tree = list(_private_tree(item))
         members = set(tree)
+        # Formulas recorded as analyzed hold their Cells and Spaces
+        self._visited = {obj for obj in self._visited
+                         if obj not in members
+                         and getattr(obj, 'parent', None) not in members}
         for key in [key for key, value in self.dynamic_cache.items()
                     if value._impl in members]:
             del self.dynamic_cache[key]
