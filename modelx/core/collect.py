@@ -121,6 +121,22 @@ class CollectNode(NodeFactory):
         return self._baseattrs
 
 
+def frame_of(obj):
+    """The collect frame that owns ``obj``, released or not, or None."""
+    frame = getattr(obj, '_collect_frame', None)
+    if frame is None:
+        frame = getattr(getattr(obj, 'parent', None), '_collect_frame', None)
+    return frame
+
+
+def _private_tree(space):
+    yield space
+    for child in space.named_spaces.values():
+        yield from _private_tree(child)
+    for item in space.param_spaces.values():
+        yield from _private_tree(item)
+
+
 class _CollectFrame:
     """Private item tree and the external dependencies it observes."""
 
@@ -132,6 +148,7 @@ class _CollectFrame:
         self.names_by_code = names_by_code
         self.dynamic_cache = {}
         self.spaces = {}    # private Space -> matching Direct Space, if any
+        self.released_bases = set()     # dynbase idstrs of items released early
         self._visited = set()
 
     def owns(self, obj):
@@ -203,12 +220,31 @@ class _CollectFrame:
             frame=self, direct=space.param_spaces.get(key))
 
     def discard_private_rollbacks(self, rolledback, start):
+        # Nodes of this frame, including those of items released early
         retained = []
         for _ in range(len(rolledback) - start):
             node = rolledback.pop()
-            if not self.owns(node[OBJ]):
+            if frame_of(node[OBJ]) is not self:
                 retained.append(node)
         rolledback.extend(reversed(retained))
+
+    def release_item(self, item):
+        """Release a private ItemSpace of this frame and its tree early.
+
+        Its values have no graph nodes, and nothing can change while the
+        frame is evaluated, so dropping them invalidates nothing: a later
+        read makes the item again. The dependencies that the item observed
+        are already in ``nodes`` and ``refs``.
+        """
+        tree = list(_private_tree(item))
+        members = set(tree)
+        for key in [key for key, value in self.dynamic_cache.items()
+                    if value._impl in members]:
+            del self.dynamic_cache[key]
+        for space in reversed(tree):
+            self.released_bases.add(space._dynbase.idstr)
+            self.spaces.pop(space, None)
+            space._release_collect_space()
 
     def release(self):
         for space in reversed(self.spaces):
@@ -345,6 +381,7 @@ class CollectRunner(NodeFactoryImpl):
                 outputs = prepare_output(item.cells[OUTPUTS].interface(), _LIVE_TYPES)
                 accumulator.add(coordinate, outputs)
                 bases.update(sp._dynbase.idstr for sp in frame.spaces)
+                bases.update(frame.released_bases)
                 if len(rolledback) > rollback_start:
                     # Caught errors no longer need to retain this coordinate's Cells.
                     frame.discard_private_rollbacks(rolledback, rollback_start)

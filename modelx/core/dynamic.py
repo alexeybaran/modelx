@@ -203,6 +203,39 @@ class DynamicSpaceImpl(BaseSpaceImpl):
         self._dynbase._dynamic_subs.remove(self)
         super().on_delete()
 
+    def del_private_item(self, key):
+        """``del Child[key]`` in a formula of a private collect item.
+
+        Releases the ItemSpace ``self[key]`` of this Space of a private
+        collect item, and its tree, before the private item ends.
+        """
+        from modelx.core.base import Impl as _Impl
+        frame = self._collect_frame
+        executor = self.system.executor
+        current = executor.collect_frame
+        while current is not None and current is not frame:
+            current = current.enclosing
+        if current is None or self not in frame.spaces:
+            raise RuntimeError(
+                'A cached external formula cannot read a temporary Collect ItemSpace')
+        executor._check_collect_boundary(frame)
+        item = self.param_spaces.get(key)
+        if item is None:
+            raise KeyError(key)
+        for node in executor.callstack:
+            obj = node[0]
+            space = obj if hasattr(obj, 'param_spaces') else getattr(
+                obj, 'parent', getattr(obj, 'space', None))
+            while isinstance(space, _Impl) and space.is_dynamic():
+                if space is item:
+                    raise RuntimeError(
+                        "%s cannot be deleted while it is being calculated"
+                        % item.get_repr(fullname=True, add_params=True))
+                space = space.parent
+        del self.param_spaces[key]
+        del self._named_itemspaces[item.name]
+        frame.release_item(item)
+
     def _release_collect_space(self):
         for cells in self.cells.values():
             cells.data.clear()

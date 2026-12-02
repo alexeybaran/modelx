@@ -2028,6 +2028,14 @@ class Namespace(BaseNamespace):
     def __getitem__(self, key):
         return self._impl.get_itemspace(tuplize_key(self, key)).namespace
 
+    def __delitem__(self, key):
+        # A formula of a private collect item may release an item of a
+        # Space in that item. Other Spaces cannot be edited by formulas.
+        impl = self._impl
+        if getattr(impl, '_collect_frame', None) is None:
+            raise TypeError("'Namespace' object does not support item deletion")
+        impl.del_private_item(get_node(impl, tuplize_key(self, key), {})[KEY])
+
     @property
     def _name(self):
         return self._impl.name
