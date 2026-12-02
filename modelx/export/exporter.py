@@ -944,10 +944,15 @@ class SpaceTranslator(ParentTranslator):
 
     @property
     def {method}(self):
-        # Defined on the Space only, as in modelx: not on its ItemSpaces
-        if self._mx_roots:
+        # Defined on the Space and on its copies in ItemSpaces, as in
+        # modelx, but not on its own ItemSpaces: the last root of an
+        # ItemSpace is itself.
+        if self._mx_roots and self._mx_roots[-1] is self:
             raise AttributeError(
                 "Attribute '{method}' is not in an ItemSpace of " + self._name)
+        if self._parent is None:
+            raise RuntimeError(
+                "collect() of a released temporary Collect ItemSpace")
         return self._mx_collect_run
 
     """)

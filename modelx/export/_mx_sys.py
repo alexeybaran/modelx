@@ -192,6 +192,9 @@ def release_collect_item(item):
             nested.clear()
         space._mx_cells.clear()
         space._mx_roots.clear()
+        cache = getattr(space, '_mx_collect_cache', None)
+        if cache:
+            cache.clear()   # collect() results of a Space in the item
         space._space = None
         space._parent = None
 
@@ -235,7 +238,9 @@ def collect_from_space(space, domain, item, args, cache):
     if _PRIVATE_ROOTS:
         check_private_args(space, args)
     cls = type(space)
-    hook = getattr(cls, '_mx_collect_hook', None)
+    # A hook of version 1 takes over collect() of a Space outside
+    # ItemSpaces only. modelx evaluates the copy of the Space in an ItemSpace.
+    hook = None if space._mx_roots else getattr(cls, '_mx_collect_hook', None)
     if hook is not None:
         version = getattr(cls, '_mx_collect_hook_version', None)
         if type(version) is not int or version not in COLLECT_HOOK_VERSIONS:
