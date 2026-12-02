@@ -161,7 +161,7 @@ class DynamicSpaceImpl(BaseSpaceImpl):
                 and value.is_relative):
             impl = interface._impl.idstr
             root = self.rootspace._dynbase.idstr
-            return not (root == impl or root == impl[:len(root)])
+            return not (impl == root or impl.startswith(root + '.'))
         return False
 
     def _resolve_in_enclosing(self, value):
@@ -195,7 +195,7 @@ class DynamicSpaceImpl(BaseSpaceImpl):
 
                 if root == impl:
                     return self.rootspace
-                elif root == impl[:rootlen]:
+                elif impl.startswith(root + '.'):
                     return self.rootspace.get_impl_from_name(
                         impl[rootlen+1:]) # +1 to remove preceding dot
                 else:

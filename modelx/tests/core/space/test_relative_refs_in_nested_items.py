@@ -82,3 +82,20 @@ def test_an_item_on_another_base_resolves_its_own_references():
     assert m.Path[1].Trial[0].who() == 'Other 1'
     assert m.Path[1].Trial[0]._impl._dynbase_refs['P'] is m.Path[1].Other._impl
     m.close()
+
+
+def test_a_sibling_whose_name_starts_with_the_space_name():
+    # Review F10 (B3): Path.Trial2 was taken as inside Path.Trial, and the
+    # whole namespace of Path[k].Trial[b] failed.
+    m = mx.new_model()
+    Path = m.new_space('Path', formula='lambda k: None')
+    T2 = Path.new_space('Trial2')
+    T2.new_cells('c', 'lambda: 100 + k')
+    Other = Path.new_space('Other')
+    Other.new_cells('c', 'lambda: 100 + k')
+    Trial = Path.new_space('Trial', formula='lambda b: None', refs={'T2': T2, 'O': Other})
+    Trial.new_cells('via_t2', 'lambda: T2.c()')
+    Trial.new_cells('via_other', 'lambda: O.c()')
+    assert m.Path[1].Trial[0].via_other() == 101
+    assert m.Path[1].Trial[0].via_t2() == 101
+    m.close()
