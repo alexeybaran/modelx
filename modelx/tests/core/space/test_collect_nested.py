@@ -603,3 +603,18 @@ def test_deep_recursion_in_inner_items():
     assert not private_impls()
     assert_no_private_state(m)
     m.close()
+
+
+def test_collect_of_a_private_space_cannot_be_a_cached_argument(model):
+    # Review F5 (C3): the bound collect() of a private Space became a key of
+    # a durable cache, as the export refuses.
+    R = model.new_space('R')
+    R.new_cells('g', 'lambda fn: 1.0')
+    model.Path.R = R
+    model.Path.solve.formula = 'lambda: R.g(Trial.collect) + Trial.collect(1.0).sum.v'
+    with pytest.raises(FormulaError, match='cannot take a temporary Collect ItemSpace'):
+        model.Path.collect()
+    assert not len(R.g)
+    model.Path.solve.formula = _solve
+    model.Path.collect()
+    assert not private_impls()

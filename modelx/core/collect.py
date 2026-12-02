@@ -189,7 +189,8 @@ class _CollectFrame:
             if isinstance(value, (Interface, BaseNamespace)):
                 if self.owner_of(value._impl) is not None:
                     return True
-            elif isinstance(value, MethodType) and isinstance(value.__self__, CellsImpl):
+            elif isinstance(value, MethodType):
+                # A Cells, or the collect() of a Space in a private item
                 if self.owner_of(value.__self__) is not None:
                     return True
             elif type(value) is tuple or type(value) is frozenset:
