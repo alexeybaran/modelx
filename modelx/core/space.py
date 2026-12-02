@@ -825,9 +825,10 @@ class UserSpace(BaseSpace, EditableParent):
         A formula of the temporary ItemSpace can release an item of one of
         its child Spaces before the ItemSpace ends, with
         ``del Child[key]``: its values are dropped, and reading
-        ``Child[key]`` again calculates it again. This releases nothing
-        the result depends on, because every value of the temporary
-        ItemSpace is final while it is calculated.
+        ``Child[key]`` again calculates it again, and a Cells of the
+        released item kept from before raises :obj:`RuntimeError`. This
+        releases nothing the result depends on, because every value of
+        the temporary ItemSpace is final while it is calculated.
 
         Args:
             over (dict): One parameter of the Space formula mapped to the
