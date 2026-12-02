@@ -231,3 +231,19 @@ def test_failures_around_a_release(model, where):
         model.Path.collect()      # a new run drops the traceback
     assert not private_impls()
     assert alive_states() == 0
+
+
+def test_a_held_cells_of_a_released_item_cannot_be_called(model):
+    # Review F4 (A1): the released Cells was evaluated as a durable Cells
+    # and its node went into the durable trace graph.
+    model.Path.Trial.new_cells('const', 'lambda: 21.0')
+    model.Path.solve.formula = """def solve():
+    f = Trial[1.0].const
+    v = f()
+    del Trial[1.0]
+    return v + f()"""
+    with pytest.raises(FormulaError, match='was released and cannot be read'):
+        model.Path.collect()
+    model.Path.solve.formula = _solve
+    model.Path.collect()
+    assert not private_impls()

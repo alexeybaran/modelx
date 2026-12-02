@@ -7,6 +7,7 @@ from collections import deque
 from typing import Optional
 import modelx   # https://bugs.python.org/issue18145
 from modelx.core.errors import DeepReferenceError, FormulaError
+from modelx.core.collect import frame_of
 from modelx.core.execution.trace import (
     OBJ, KEY, get_node_repr, TraceGraph, ReferenceGraph, TraceNode
 )
@@ -63,6 +64,12 @@ class NonThreadedExecutor:
                 # self.callstack.append(node)
                 # self.callstack.pop()
         else:
+            if frame is not None and frame_of(obj) is not None:
+                # A private object outside the running frames: an item released
+                # early, or one of a finished collect. Its value would go to the
+                # durable graph.
+                raise RuntimeError(
+                    'A temporary Collect ItemSpace was released and cannot be read')
             if self.is_executing:
                 value = self._eval_formula(node)
             else:
@@ -156,6 +163,9 @@ class NonThreadedExecutor:
                 owner = frame.owner_of(ref)
                 if owner is not None:
                     self._check_collect_boundary(owner)
+                elif frame_of(ref) is not None:
+                    raise RuntimeError(
+                        'A temporary Collect ItemSpace was released and cannot be read')
             self.refstack.append((self.callstack.counter - 1, ref))
         return ref
 
