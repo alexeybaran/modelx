@@ -112,7 +112,13 @@ What modelx guarantees
   returned as it is. :obj:`None` makes the export evaluate the items serially,
   and that result is stored. Nothing is stored when the hook raises.
 * An ItemSpace has no ``collect``: reading it raises
-  :obj:`AttributeError`, as in live modelx.
+  :obj:`AttributeError`, as in live modelx. A child Space in an
+  ItemSpace, such as ``Path[k].Trial``, has the ``collect()`` its Space
+  declares, cached in that object. The hook is not called for it:
+  ``collect()`` of a Space whose ``_mx_roots`` is not empty is evaluated
+  by modelx with ``_mx_collect_item``, serially when called from a worker
+  item. A later
+  version of the hook can take it over.
 * While ``collect()`` evaluates its private items, a cached call of a
   Space outside them that takes one of them, or one of their Cells, as
   an argument raises :obj:`RuntimeError`, as in live modelx. Items built

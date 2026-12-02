@@ -833,6 +833,15 @@ class UserSpace(BaseSpace, EditableParent):
         releases nothing the result depends on, because every value of
         the temporary ItemSpace is final while it is calculated.
 
+        A child Space that declares collect has ``collect()`` in every
+        ItemSpace of its parent, with results of its own: ``Trial.collect(b)``
+        in a formula of ``Path[k]`` evaluates items of ``Path[k].Trial``,
+        which see the parameters of ``Path[k]`` and, through a Reference to
+        ``Path`` set in ``Trial``, its Cells. In a temporary ItemSpace of
+        ``Path.collect()`` the result is calculated once, released with the
+        ItemSpace, and its dependencies are those of ``Path.collect()``; in a
+        Direct ItemSpace it is kept until the ItemSpace is deleted.
+
         Args:
             over (dict): One parameter of the Space formula mapped to the
                 domain: a zero-argument Cells of this Space, or the name

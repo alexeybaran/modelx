@@ -64,6 +64,17 @@ Enhancements
   does not check that a formula uses a released item or deletes the item
   being calculated: the result is undefined there, where modelx raises.
 
+  A child Space can declare ``collect()`` too, and each copy of it in an
+  ItemSpace has it, with results of its own. In a formula of a temporary
+  item of ``Path.collect()``, ``Trial.collect(b)`` evaluates items of the
+  child ``Trial`` that see the parameters of the ``Path`` item, and its
+  Cells through a Reference; the result is a value of the temporary item,
+  calculated once and released with it, and what the items read outside
+  the item is a dependency of ``Path.collect()``. ``Path[k].Trial.collect(b)``
+  on a Direct ItemSpace is cached until ``Path[k]`` is deleted. Collects
+  nest to any depth. Editing the Space formula or the collect declaration
+  of a Space now also clears the collect results that ran it.
+
   Limits: one parameter is collected over; the domain must be a
   non-empty sequence of distinct, hashable values (an empty domain raises
   :obj:`ValueError`, where a loop would give no total); a ``sum`` value
