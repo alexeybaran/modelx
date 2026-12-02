@@ -136,3 +136,27 @@ def test_a_private_item_can_be_an_argument_of_its_own_cells(model, tmp_path, mon
     e = export(model, tmp_path, monkeypatch)
     assert {k: v.s for k, v in e.Path.collect().individual.items()} == live
     assert not _mx_sys._PRIVATE_ROOTS
+
+
+def test_del_binds_the_key_as_the_subscript_does(tmp_path, monkeypatch):
+    # Review F7 (A3): with a default parameter, del Trial[b] raised KeyError
+    # in the export; modelx binds the default as Trial[b] does.
+    m = mx.new_model('DelKey')
+    Path = m.new_space('Path', formula='lambda k: None', refs={'ks': (1,)})
+    Path.new_cells('solve', 'lambda: (Trial[1.0].v(), Trial.__delitem__(1.0), Trial[1.0].v())[2]')
+    Path.set_collect(over={'k': 'ks'}, outputs=lambda: {'sum': {'s': solve()}})
+    Trial = Path.new_space('Trial', formula='lambda b, scen=0: None')
+    Trial.new_cells('v', 'lambda: b + scen')
+    Single = m.new_space('Single', formula='lambda k: None')
+    live = m.Path.collect().sum.s
+    e = export(m, tmp_path, monkeypatch)
+    assert e.Path.collect().sum.s == live == 1.0
+    e.Path[1].Trial[2.0, 1]
+    del e.Path[1].Trial[2.0, 1]
+    assert not e.Path[1].Trial._mx_itemspaces
+    e.Single[3]
+    with pytest.raises(KeyError):
+        del e.Single[(3, 4)]
+    del e.Single[(3,)]
+    assert not e.Single._mx_itemspaces
+    m.close()

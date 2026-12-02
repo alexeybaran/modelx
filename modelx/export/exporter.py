@@ -986,6 +986,23 @@ class SpaceTranslator(ParentTranslator):
         del self._mx_itemspaces[item]
     """)
 
+    # In a model that declares collect: the key is bound as __call__ binds
+    # it (defaults applied), so that ``del Trial[b]`` deletes the item that
+    # ``Trial[b]`` made, as in modelx, and an item deleted from a private
+    # collect item is released.
+    delitem_keyed = textwrap.dedent("""\
+    @staticmethod
+    def _mx_item_key({params}):
+        return {idx_args}
+
+    def __delitem__(self, item):
+        try:
+            _mx_key = {key_expr}
+        except TypeError:
+            raise KeyError(item) from None
+        _mx_sys.release_private_item(self._mx_itemspaces.pop(_mx_key))
+    """)
+
     @staticmethod
     def private_guard(space, args):
         """On a cache miss, refuse a temporary Collect ItemSpace argument,
@@ -1270,14 +1287,17 @@ class SpaceTranslator(ParentTranslator):
             else:
                 delitem = self.delitem_asis
             if space._impl.model.collect_spaces:
-                # In a model that declares collect, an item deleted from a
-                # private collect item is released as collect() releases
-                # its items, so that a formula can release a finished item
-                # of a temporary one without leaving its reference cycles
-                # to the collector.
-                delitem = delitem.replace(
-                    'del self._mx_itemspaces[item]',
-                    '_mx_sys.release_private_item(self._mx_itemspaces.pop(item))')
+                # An item deleted from a private collect item is released
+                # as collect() releases its items, so that a formula can
+                # release a finished item of a temporary one without
+                # leaving its reference cycles to the collector.
+                class_names.add('_mx_item_key')
+                delitem = self.delitem_keyed.format(
+                    params=attrs.param_str, idx_args=attrs.key_str,
+                    key_expr=('self._mx_item_key(*item)'
+                              if getitem is self.getitem_unpack else
+                              'self._mx_item_key(*item) if item.__class__ is tuple '
+                              'else self._mx_item_key(item)'))
         else:
             itemspace_dict = ''
             itemspace_methods = ''
