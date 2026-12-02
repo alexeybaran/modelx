@@ -41,6 +41,23 @@ def _v():
             + shape() + adj() + bump + G)
 
 
+def bisect(f, lo, hi):
+    flo = f(lo)
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        fm = f(mid)
+        if (fm > 0) == (flo > 0):
+            lo, flo = mid, fm
+        else:
+            hi = mid
+    return hi
+
+
+def _solve2():
+    # a solver over the inner collect
+    return bisect(lambda bb: Trial.collect(bb).sum.v - 100.0 * k, -100.0, 100.0)
+
+
 def _solve():
     # Trial.collect(1.0) twice: computed once in each item of Path
     return (Trial.collect(1.0).sum.v + Trial.collect(2.0).sum.v
@@ -70,6 +87,8 @@ def build():
                        refs={'ks': KS, 'np': np, 'track': track, 'w': 0.0, 'c2': 1.0})
     Path.new_cells('ue', 'lambda: track(np.arange(4.0) * k * w * c2)')
     Path.new_cells('solve', _solve)
+    Path.new_cells('solve2', _solve2)
+    Path.bisect = bisect
     Path.set_collect(over={'k': 'ks'}, outputs=_path_outputs)
     Trial = Path.new_space('Trial', bases=TrialBase, formula=_trial_formula, refs={
         'P': Path, 'js': JS, 'Data': Data, 'Curve': Curve, 'factor': 2.0,
@@ -449,6 +468,7 @@ READS = {
                           tuple(v.s for v in m.Path.collect().individual.values())),
     'dependent': lambda m: m.Res.total(),
     'durable': lambda m: m.Res.durable(),
+    'direct_solver': lambda m: m.Path[2].solve2(),
 }
 
 
@@ -474,8 +494,9 @@ def test_every_edit_invalidates_what_ran_the_child_space(edit, target):
     EDITS[edit](fresh)
     want = outcome(fresh, read)
     assert got == want, (got, want)
-    if edit not in ('outer_domain',) and not (
-            target == 'durable' and edit == 'outer_domain'):
+    # The solver reads no trial at b = 1.0, where the input is.
+    if edit != 'outer_domain' and not (
+            target == 'direct_solver' and edit == 'input_on_a_durable_nested_item'):
         assert got != before
     assert_no_private_state(m)
     m.close()
