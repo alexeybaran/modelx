@@ -154,6 +154,22 @@ Enhancements
 Backward Incompatible Changes
 ==============================
 
+* A relative Reference in an ItemSpace of a child Space of an ItemSpace,
+  such as ``Path[k].Trial[b]``, now names the matching object of the
+  enclosing ItemSpace: with ``Trial.P = Path``, ``P`` is ``Path[k]`` in
+  ``Path[k].Trial[b]``, as it already was in ``Path[k].Trial`` and as it
+  is in exported models. It named the static ``Path`` there before, so
+  formulas reading the parameters of ``Path`` raised :obj:`NameError`
+  (or the Reference raised :obj:`ValueError` with refmode
+  ``'relative'``), and formulas that did not fail read the static Space:
+  its References and inputs instead of the item's. Those values change.
+  A target outside every enclosing tree is mapped as before. The lifelib
+  models with nested parameterized Spaces (nestedlife, ifrs17sim,
+  solvency2) bind every such Reference and compute every value as
+  before. A Space whose name starts with the name of the item's Space
+  (``Path.Trial2`` next to ``Path.Trial``) is no longer taken as inside
+  it, which made the namespace of the item fail.
+
 * :class:`~modelx.core.space.UserSpace` has the new method
   :meth:`~modelx.core.space.UserSpace.set_collect`, so in a script
   ``space.set_collect`` is the method, also for a Space that has a member
