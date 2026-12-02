@@ -135,15 +135,36 @@ class DynamicSpaceImpl(BaseSpaceImpl):
                 self._dynbase_refs,
                 self.model._global_refs)
 
-    def _init_dynbaserefs(self):
+    def _init_dynbaserefs(self, counterpart=None):
         # Populate _dynbase_refs creating relative reference within
         # the dynamic space tree.
         # Called from ItemSpaceParent.__init__ at last.
+        # ``counterpart`` is the Space in the parent's tree that this one
+        # copies, for an ItemSpace of a child Space in an ItemSpace. A
+        # relative Reference outside this tree takes the binding it has
+        # there, so that P names the enclosing ItemSpace Path[k] in
+        # Path[k].Trial[b] as in Path[k].Trial, as exported models do.
         for name, ref in self._dynbase.own_refs.items():
+            if counterpart is not None and self._is_outside_root(ref):
+                value = counterpart._dynbase_refs.get(name)
+                if value is not None:
+                    self._dynbase_refs[name] = value
+                    continue
             self._dynbase_refs[name] = self.wrap_impl(ref)
 
         for space in self.named_spaces.values():
-            space._init_dynbaserefs()
+            space._init_dynbaserefs(
+                counterpart.named_spaces.get(space.name)
+                if counterpart is not None else None)
+
+    def _is_outside_root(self, value):
+        interface = value.interface
+        if (isinstance(interface, Interface) and interface._is_valid()
+                and value.is_relative):
+            impl = interface._impl.idstr
+            root = self.rootspace._dynbase.idstr
+            return not (root == impl or root == impl[:len(root)])
+        return False
 
     def wrap_impl(self, value):
 
@@ -318,7 +339,7 @@ class ItemSpaceImpl(DynamicSpaceImpl):
         )
         self._bind_args(self.arguments)
         self._init_child_spaces(self)
-        self._init_dynbaserefs()
+        self._init_dynbaserefs(parent if parent.is_dynamic() else None)
         self.tree_dynbases = tuple(self._iter_tree_dynbases(self))
 
     def _init_root(self, parent):
