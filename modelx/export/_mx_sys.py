@@ -161,6 +161,14 @@ def check_private_args(callee, args):
                     'Collect ItemSpace argument')
 
 
+def release_private_item(item):
+    """Release an item deleted from a private collect item, as collect()
+    releases its items. A deleted Direct item is left as it is: a value
+    can still hold it, as in modelx, where the graph clears such values."""
+    if _PRIVATE_ROOTS and _is_private(item):
+        release_collect_item(item)
+
+
 def release_collect_item(item):
     """Break the links that keep a private ItemSpace tree alive."""
     _PRIVATE_ROOTS.discard(id(item))

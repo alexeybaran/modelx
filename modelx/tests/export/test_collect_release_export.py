@@ -101,12 +101,17 @@ def test_a_deleted_item_is_released_without_the_cycle_collector(model, tmp_path,
     finally:
         gc.enable()
     assert {k: v.s for k, v in r.individual.items()} == expected
-    # A Direct ItemSpace deleted by the driver is released too
-    item = e.Path[2]
-    trial = item.Trial[1.0]
-    assert trial.resid() == 19.0
+
+
+def test_a_deleted_direct_item_stays_usable_as_before(model, tmp_path, monkeypatch):
+    # Review F3 (A5): every deleted item was released, so a cached Cells
+    # that returned a Direct item failed after the driver deleted it.
+    model.new_space('Res', refs={'Path': model.Path}).new_cells('get', 'lambda: Path[2]')
+    e = export(model, tmp_path, monkeypatch)
+    assert e.Res.get().Trial[3.0].resid() == 17.0
     del e.Path[2]
-    assert item._parent is None and not item._mx_spaces and not item._mx_itemspaces
+    assert e.Res.get().Trial[4.0].resid() == 16.0     # as in the base export
+    assert 2 not in e.Path._mx_itemspaces
 
 
 @pytest.mark.parametrize('cells', ['pass_to_collect', 'pass_to_cells', 'pass_to_itemspace'])
