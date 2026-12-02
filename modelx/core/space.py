@@ -74,10 +74,13 @@ class BaseSpace(BaseParent, NodeFactory):
 
     def __getattr__(self, name):
 
-        if (name == "collect"
-                and getattr(self._impl, "collect_runner", None) is not None
-                and self._impl.get_attr(name) is None):
-            return self._mx_collect     # a member named collect comes first
+        if name == "collect" or name == "_mx_collect":
+            runner = getattr(self._impl, "collect_runner", None)
+            if runner is not None and (
+                    name == "_mx_collect" or self._impl.get_attr(name) is None):
+                # A member named collect comes first. A UserSpace defines
+                # _mx_collect; a child Space in an ItemSpace gets it here.
+                return self._mx_collect if name == "collect" else runner.invoke
 
         if self._impl.system.callstack.counter:     # TODO: check executer.is_executing instead
             return getattr(self._impl.namespace, name)
@@ -2025,6 +2028,10 @@ class Namespace(BaseNamespace):
         try:
             return self._impl.ns_dict[name]
         except KeyError:
+            if name == "collect" or name == "_mx_collect":
+                runner = getattr(self._impl, "collect_runner", None)
+                if runner is not None:
+                    return runner.invoke
             raise AttributeError(f"{name!r} not found")
 
     def __contains__(self, item):
@@ -2427,9 +2434,24 @@ class UserSpaceImpl(*_user_space_impl_base):
 
     def del_collect(self):
         if self in self.model.collect_spaces:
-            self.collect_runner.clear()
+            runner = self.collect_runner
+            runner.clear()
+            for bound in list(runner.bound):
+                bound.clear()
+            # Results of other Spaces whose private items called it
+            self.model.itemspacemgr.invalidate_collect(self)
             self.collect_runner = None
             self.model.collect_spaces.discard(self)
+
+    def set_formula(self, formula):
+        super().set_formula(formula)
+        # The edit pipeline does not see a Space formula. Collect results
+        # whose private items were made with it are cleared here.
+        self.model.itemspacemgr.invalidate_collect(self)
+
+    def del_formula(self):
+        super().del_formula()
+        self.model.itemspacemgr.invalidate_collect(self)
 
     def del_all_itemspaces(self):
         if self in self.model.collect_spaces:

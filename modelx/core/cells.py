@@ -1039,20 +1039,25 @@ class CellsImpl(*_cells_impl_base):
             else:
                 raise KeyError("Assignment in cells other than %s" % key)
         else:
-            runner = None
+            runners = []
             if (key not in self.input_keys and self.parent.is_dynamic()
                     and self.model.collect_spaces):
                 # A new input can replace a value calculated in a private
                 # Collect item. There is no Direct node for that calculation.
+                # The items of collect() of the root Space and of the child
+                # Spaces in ItemSpaces above this one share the inputs.
                 parent = self.parent
                 while parent.is_dynamic():
                     parent = parent.parent
+                    runner = getattr(parent, '_bound_runner', None)
+                    if runner is not None and runner.data:
+                        runners.append(runner)
                 if parent in self.model.collect_spaces:
-                    runner = parent.collect_runner
+                    runners.append(parent.collect_runner)
             if self.system._recalc_dependents:
                 graph = self.model.tracegraph
                 targets = graph.get_startnodes_from(node)
-                if runner is not None:
+                for runner in runners:
                     for args in runner.data:
                         collect_node = key_to_node(runner, args)
                         targets.extend(graph.get_startnodes_from(collect_node) or [collect_node])
@@ -1060,7 +1065,7 @@ class CellsImpl(*_cells_impl_base):
             self._store_value(key, value)
             self.model.tracegraph.add_node(node)
             self.input_keys.add(key)
-            if runner is not None:
+            for runner in runners:
                 runner.clear()
             if self.system._recalc_dependents:
                 for trg in targets:

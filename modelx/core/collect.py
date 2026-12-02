@@ -24,6 +24,14 @@ coordinate is evaluated in a private ItemSpace that shares authored
 inputs with direct access. External dependencies are recorded on the
 collect node. :class:`~modelx.core.itemspaces.ItemSpaceManager` also
 invalidates the node when the item's templates change.
+
+A child Space in an ItemSpace, such as ``Path[k].Trial``, has the
+``collect()`` that its base Space declares (:class:`BoundCollectRunner`),
+with a result cache of its own. In a Direct ItemSpace the results are
+nodes of the trace graph, kept until the ItemSpace is deleted. In a
+private ItemSpace of another ``collect()`` they are private values of
+that item: the items run for the same durable collect node, whose
+dependencies they extend, and everything is released with the item.
 """
 
 from collections import OrderedDict
@@ -138,12 +146,17 @@ def _private_tree(space):
 
 
 class _CollectFrame:
-    """Private item tree and the external dependencies it observes."""
+    """Private item tree and the external dependencies it observes.
 
-    def __init__(self, caller, nodes, refs, enclosing, names_by_code):
+    The frames of a collect of a private item share the ``caller``,
+    ``nodes``, ``refs`` and ``bases`` of the frame that owns the item.
+    """
+
+    def __init__(self, caller, nodes, refs, bases, enclosing, names_by_code):
         self.caller = caller
         self.nodes = nodes
         self.refs = refs
+        self.bases = bases
         self.enclosing = enclosing
         self.names_by_code = names_by_code
         self.dynamic_cache = {}
@@ -160,6 +173,13 @@ class _CollectFrame:
             if frame.owns(obj):
                 return frame
             frame = frame.enclosing
+
+    def encloses(self, frame):
+        while frame is not None:
+            if frame is self:
+                return True
+            frame = frame.enclosing
+        return False
 
     def owns_cache_key(self, key):
         pending = list(key)
@@ -209,7 +229,7 @@ class _CollectFrame:
                 if isinstance(ref, ReferenceImpl) and self.owner_of(ref) is None:
                     self.refs.add(ref)
 
-    def new_item(self, space, key):
+    def new_item(self, space, key, direct):
         from modelx.core.dynamic import ItemSpaceImpl
 
         self.record_formula_refs(space)
@@ -217,14 +237,14 @@ class _CollectFrame:
         return ItemSpaceImpl(
             parent=space, base=base, name=None, refs=refs,
             arguments=node_get_args(key_to_node(space, key)), cache=None,
-            frame=self, direct=space.param_spaces.get(key))
+            frame=self, direct=direct)
 
     def discard_private_rollbacks(self, rolledback, start):
-        # Nodes of this frame, including those of items released early
+        # Nodes of this frame and of the frames of nested collects in it
         retained = []
         for _ in range(len(rolledback) - start):
             node = rolledback.pop()
-            if frame_of(node[OBJ]) is not self:
+            if not self.encloses(frame_of(node[OBJ])):
                 retained.append(node)
         rolledback.extend(reversed(retained))
 
@@ -263,7 +283,7 @@ class CollectRunner(NodeFactoryImpl):
     """The declaration of a collected Space and its ``collect()`` node."""
 
     __slots__ = ('space', 'parameter', 'domain', 'data', 'bases',
-                 'interface', '_formula_of', '_formula')
+                 'interface', '_formula_of', '_formula', 'bound')
 
     is_cached = True
 
@@ -276,10 +296,29 @@ class CollectRunner(NodeFactoryImpl):
         self.interface = CollectNode(self)
         self._formula_of = None
         self._formula = None
+        self.bound = set()      # BoundCollectRunners that hold durable results
+
+    def __setstate__(self, state):
+        # Pickles from before nested collect have no 'bound'.
+        attrs = {}
+        for part in (state if isinstance(state, tuple) else (state,)):
+            if part:
+                attrs.update(part)
+        attrs.setdefault('bound', set())
+        for name, value in attrs.items():
+            setattr(self, name, value)
 
     @property
     def model(self):
         return self.space.model
+
+    @property
+    def parent(self):
+        return self.space
+
+    @property
+    def declaration(self):
+        return self
 
     @property
     def formula(self):
@@ -291,6 +330,9 @@ class CollectRunner(NodeFactoryImpl):
             self._formula = _RunnerFormula(Signature(params))
             self._formula_of = space_formula
         return self._formula
+
+    def invoke(self, *args, **kwargs):
+        return self.call(args, kwargs)
 
     # ----------------------------------------------------------------------
     # Declaration
@@ -361,14 +403,26 @@ class CollectRunner(NodeFactoryImpl):
         node = get_node(self, args, kwargs)
         return self.space.system.executor.eval_node(node)
 
+    def on_store(self):
+        pass
+
     def on_eval_formula(self, key):
         space = self.space
-        caller = (self, key)
         executor = space.system.executor
+        current = executor.collect_frame
+        owner = current.owner_of(self) if current is not None else None
+        if owner is None:
+            caller = (self, key)
+            nodes, refs, bases = set(), set(), set()
+            direct_parent = space
+        else:
+            # The collect of a private item: its items work for the durable
+            # node that the item works for, and are released with the item.
+            caller, nodes, refs, bases = owner.caller, owner.nodes, owner.refs, owner.bases
+            direct_parent = owner.spaces.get(space)
         signature = space.formula.signature
         values = dict(zip(self.formula.parameters, key))
         accumulator = Accumulator()
-        nodes, refs, bases = set(), set(), set()
         names_by_code = {}
         rolledback = executor.rolledback
         for coordinate in normalize_domain(self.domain_value()):
@@ -377,11 +431,13 @@ class CollectRunner(NodeFactoryImpl):
                 signature, OrderedDict((name, values[name]) for name in signature.parameters))
             item_key = get_node(space, bound.args, bound.kwargs)[KEY]
             previous_frame = executor.collect_frame
-            frame = _CollectFrame(caller, nodes, refs, previous_frame, names_by_code)
-            executor.collect_frame = frame
+            frame = _CollectFrame(caller, nodes, refs, bases, previous_frame, names_by_code)
             rollback_start = len(rolledback)
             try:
-                item = frame.new_item(space, item_key)
+                executor.collect_frame = frame
+                direct = (direct_parent.param_spaces.get(item_key)
+                          if direct_parent is not None else None)
+                item = frame.new_item(space, item_key, direct)
                 outputs = prepare_output(item.cells[OUTPUTS].interface(), _LIVE_TYPES)
                 accumulator.add(coordinate, outputs)
                 bases.update(sp._dynbase.idstr for sp in frame.spaces)
@@ -393,10 +449,72 @@ class CollectRunner(NodeFactoryImpl):
                 executor.collect_frame = previous_frame
                 frame.release()
         result = accumulator.result()
-        for node in nodes - {caller}:
-            self.model.tracegraph.add_edge(node, caller)
-        for ref in refs:
-            self.model.refgraph.add_edge(ref, caller)
-        self.bases.update(bases)
+        if owner is None:
+            for node in nodes - {caller}:
+                self.model.tracegraph.add_edge(node, caller)
+            for ref in refs:
+                self.model.refgraph.add_edge(ref, caller)
+            self.bases.update(bases)
+            self.on_store()
         self.data[key] = result
         return result
+
+
+class BoundCollectRunner(CollectRunner):
+    """``collect()`` of a child Space in an ItemSpace, such as ``Path[k].Trial``.
+
+    ``declaration`` is the runner of the base UserSpace. Items are made by
+    the DynamicSpace ``space`` and see the ItemSpace it belongs to through
+    the parent chain. The results are cached here: durable when ``space``
+    is in a Direct ItemSpace, private when it is in a private one.
+    """
+
+    __slots__ = ('_declaration',)
+
+    def __init__(self, space, declaration):
+        CollectRunner.__init__(self, space, declaration.parameter, declaration.domain)
+        self._declaration = declaration
+
+    @property
+    def declaration(self):
+        return self._declaration
+
+    def check(self):
+        space = self.space
+        frame = getattr(space, '_collect_frame', None)
+        if frame is not None:
+            current = space.system.executor.collect_frame
+            if space not in frame.spaces or current is None or not frame.encloses(current):
+                raise RuntimeError(
+                    'A cached external formula cannot read a temporary Collect ItemSpace')
+        declaration = self._declaration
+        declaration.check()
+        if space.formula is not declaration.space.formula:
+            raise ValueError(
+                "%s was made before the formula of %s changed; delete the "
+                "ItemSpace it belongs to and read it again" % (
+                    space.get_repr(fullname=True, add_params=False),
+                    declaration.space.get_repr(fullname=True)))
+
+    def domain_value(self):
+        space = self.space
+        cells = space.cells.get(self.domain)
+        if cells is not None:
+            return cells.interface()
+        ref = space._dynbase_refs[self.domain]
+        if isinstance(ref, ReferenceImpl):
+            return space.system.executor.add_reference(ref).interface
+        return ref.interface
+
+    def on_store(self):
+        self._declaration.bound.add(self)
+
+    def on_clear_trace(self, key):
+        CollectRunner.on_clear_trace(self, key)
+        if not self.data:
+            self._declaration.bound.discard(self)
+
+    def release(self):
+        """Drop the private results of a released temporary item."""
+        self.data.clear()
+        self.bases.clear()

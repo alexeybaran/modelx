@@ -66,6 +66,7 @@ class DynamicSpaceImpl(BaseSpaceImpl):
         "rootspace",
         "_dynbase_refs",
         "_collect_frame",
+        "_bound_runner",
     ) + get_mixin_slots(BaseSpaceImpl)
 
     def __init__(
@@ -81,6 +82,7 @@ class DynamicSpaceImpl(BaseSpaceImpl):
         direct=None,
     ):
         self._dynbase = base
+        self._bound_runner = None
         if frame is None:
             base._dynamic_subs.append(self)
         else:
@@ -234,6 +236,11 @@ class DynamicSpaceImpl(BaseSpaceImpl):
             space.on_delete()
             del self.named_spaces[space.name]
         self.del_all_itemspaces()
+        runner = getattr(self, '_bound_runner', None)
+        if runner is not None:
+            runner.clear()
+            runner.declaration.bound.discard(runner)
+            self._bound_runner = None
         self._dynbase._dynamic_subs.remove(self)
         super().on_delete()
 
@@ -270,7 +277,27 @@ class DynamicSpaceImpl(BaseSpaceImpl):
         del self._named_itemspaces[item.name]
         frame.release_item(item)
 
+    @property
+    def collect_runner(self):
+        """``collect()`` of the base Space, bound to this Space, or None.
+
+        A child Space in an ItemSpace has the collect that its base Space
+        declares, with results of its own.
+        """
+        declaration = getattr(self._dynbase, 'collect_runner', None)
+        if declaration is None:
+            return None
+        runner = getattr(self, '_bound_runner', None)
+        if runner is None or runner.declaration is not declaration:
+            from modelx.core.collect import BoundCollectRunner
+            runner = self._bound_runner = BoundCollectRunner(self, declaration)
+        return runner
+
     def _release_collect_space(self):
+        runner = getattr(self, '_bound_runner', None)
+        if runner is not None:
+            runner.release()
+            self._bound_runner = None
         for cells in self.cells.values():
             cells.data.clear()
             cells.on_delete()
@@ -316,6 +343,8 @@ class ItemSpaceImpl(DynamicSpaceImpl):
 
     interface_cls = ItemSpace
 
+    collect_runner = None   # An ItemSpace has no collect()
+
     __slots__ = (
         "_arguments",
         "argvalues",
@@ -334,7 +363,8 @@ class ItemSpaceImpl(DynamicSpaceImpl):
         frame=None,
         direct=None,
     ):
-        if frame is not None and not parent.is_dynamic():
+        if frame is not None and parent not in frame.spaces:
+            # The root of a private item of collect()
             name = '__Collect'
             container = {}
         elif name is None:

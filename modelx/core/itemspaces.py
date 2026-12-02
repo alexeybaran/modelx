@@ -90,15 +90,13 @@ class ItemSpaceManager:
         # collect() deleted the ItemSpaces it created; its node keeps the
         # dynbases of their trees and is cleared as they would have been.
         runners = []
-        for space in self.model.collect_spaces:
-            runner = space.collect_runner
-            if runner.data:
-                mros = set()
-                for idstr in runner.bases:
-                    mros.update(self._mros(idstr, mro_cache))
-                if (dirty & (runner.bases | mros | {space.idstr})
-                        or dirty_bases & runner.bases):
-                    runners.append(runner)
+        for runner in self._iter_collect_runners():
+            mros = set()
+            for idstr in runner.bases:
+                mros.update(self._mros(idstr, mro_cache))
+            if (dirty & (runner.bases | mros | {runner.declaration.space.idstr})
+                    or dirty_bases & runner.bases):
+                runners.append(runner)
 
         for parent, key in targets:
             parent.clear_itemspace_at(key)  # no-op if a cascade or an
@@ -106,10 +104,42 @@ class ItemSpaceManager:
         for runner in runners:
             runner.clear()
 
+    def _iter_collect_runners(self):
+        """Every collect runner that holds durable results: those of the
+        Spaces that declare collect and those bound to their dynamic
+        subs in Direct ItemSpaces."""
+        for space in list(self.model.collect_spaces):
+            runner = space.collect_runner
+            if runner.data:
+                yield runner
+            yield from list(runner.bound)
+
+    def invalidate_collect(self, space):
+        """Clear the durable collect results that ran ``space``.
+
+        For edits that do not go through the edit pipeline, such as a
+        Space formula or a collect declaration: every result whose items
+        were built on ``space``, on a Space derived from it, or, for a
+        bound collect, declared by it.
+        """
+        if not self.model.collect_spaces:
+            return
+        idstr = space.idstr
+        mro_cache = {}
+        targets = []
+        for runner in self._iter_collect_runners():
+            names = set(runner.bases)
+            names.add(runner.declaration.space.idstr)
+            if idstr in names or any(
+                    idstr in self._mros(name, mro_cache) for name in names):
+                targets.append(runner)
+        for runner in targets:
+            runner.clear()
+
     def _invalidate_all(self):
         targets = list(self._iter_foreign_targets(self.model.yield_spaces()))
-        for space in list(self.model.collect_spaces):
-            space.collect_runner.clear()
+        for runner in list(self._iter_collect_runners()):
+            runner.clear()
         for space in self.model.yield_spaces():
             space.del_all_itemspaces()
         for parent, key in targets:

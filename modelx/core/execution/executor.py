@@ -297,7 +297,7 @@ class CallStack(deque):
                 "Formula chain exceeded the %s limit" % self.maxdepth)
 
         frame = self.executor.collect_frame
-        if item[OBJ].is_cached and (frame is None or not frame.owns(item[OBJ])):
+        if item[OBJ].is_cached and (frame is None or frame.owner_of(item[OBJ]) is None):
             self.idxstack.append(stacklen)
         elif stacklen:
             self.idxstack.append(self.idxstack[-1])
@@ -315,7 +315,7 @@ class CallStack(deque):
 
         graph = self.executor.tracegraph
         frame = self.executor.collect_frame
-        private = frame is not None and frame.owns(obj)
+        private = frame is not None and frame.owner_of(obj) is not None
         boundary = False
         if private:
             boundary = True
@@ -345,7 +345,7 @@ class CallStack(deque):
             if self.refstack[-1][0] == self.counter:
                 _, ref = self.refstack.pop()
                 if boundary:
-                    if not frame.owns(ref):
+                    if frame.owner_of(ref) is None:
                         frame.refs.add(ref)
                 else:
                     self.executor.refgraph.add_edge(ref, node)
