@@ -165,6 +165,15 @@ Enhancements
 Backward Incompatible Changes
 ==============================
 
+* Editing the Space formula of a Space (``formula``, ``parameters``,
+  :meth:`~modelx.core.space.UserSpace.set_formula`,
+  :meth:`~modelx.core.space.UserSpace.del_formula`) now clears the Direct
+  ItemSpaces whose trees were made with it, as an edit of one of its Cells
+  formulas does, and the collect results that ran it. Before, a Direct
+  ItemSpace such as ``Path[k]`` kept a child ``Path[k].Trial`` made with
+  the old formula of ``Path.Trial``, and its values did not follow the
+  edit.
+
 * A relative Reference in an ItemSpace of a child Space of an ItemSpace,
   such as ``Path[k].Trial[b]``, now names the matching object of the
   enclosing ItemSpace: with ``Trial.P = Path``, ``P`` is ``Path[k]`` in
