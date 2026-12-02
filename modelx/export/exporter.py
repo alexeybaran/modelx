@@ -1258,6 +1258,14 @@ class SpaceTranslator(ParentTranslator):
                 delitem = self.delitem_single
             else:
                 delitem = self.delitem_asis
+            if space._impl.model.collect_spaces:
+                # In a model that declares collect, a deleted item is
+                # released as collect() releases its items, so that a
+                # formula can release a finished item of a temporary one
+                # without leaving its reference cycles to the collector.
+                delitem = delitem.replace(
+                    'del self._mx_itemspaces[item]',
+                    '_mx_sys.release_collect_item(self._mx_itemspaces.pop(item))')
         else:
             itemspace_dict = ''
             itemspace_methods = ''
