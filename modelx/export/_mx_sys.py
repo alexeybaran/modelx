@@ -69,8 +69,64 @@ class BaseModel(BaseParent):
         else:
             pickle_data = {}
 
-        for m_or_s in self._mx_walk():
-            m_or_s._mx_assign_refs(io_data, pickle_data)
+        _mx_loading[0] += 1     # References assigned while loading change nothing computed
+        try:
+            for m_or_s in self._mx_walk():
+                m_or_s._mx_assign_refs(io_data, pickle_data)
+        finally:
+            _mx_loading[0] -= 1
+
+
+# Models loading their References (BaseModel._mx_load_io): a Reference assigned meanwhile is
+# its initial value, not a change (see BaseSpace.__setattr__).
+_mx_loading = [0]
+
+
+def _mx_static_path(space):
+    """The names from the model to ``space`` if it is a static Space (each one is its parent's
+    child Space of that name), else None (an ItemSpace, a Space in one, or a Space still
+    being built or released)."""
+    names = []
+    while True:
+        parent = getattr(space, '_parent', None)
+        if parent is None:
+            return None
+        try:
+            if parent._mx_spaces.get(space._name) is not space:
+                return None
+        except AttributeError:      # the parent's child Spaces are not assigned yet
+            return None
+        names.append(space._name)
+        if isinstance(parent, BaseModel):
+            names.reverse()
+            return names
+        space = parent
+
+
+class StaleItemSpaceError(RuntimeError):
+    """A Reference set on a Space whose ItemSpaces hold the old value."""
+
+
+def _mx_check_reference_change(space, path, name):
+    """Refuse to set the Reference ``name`` of the static Space ``space`` (at ``path``) while
+    ItemSpaces made from it, or from a static Space that contains it, exist.
+
+    Each ItemSpace copied the Reference when it was made. Live modelx deletes such ItemSpaces
+    and computes their values again; an exported model has no dependency graph (see
+    ``export_model``) and would keep using the old value in them without a word."""
+    node, made = space._model, []
+    for depth, part in enumerate(path, 1):
+        node = node._mx_spaces[part]
+        items = getattr(node, '_mx_itemspaces', None)
+        if items:
+            made.append(f"{'.'.join(path[:depth])} ({len(items)})")
+    if made:
+        where = '.'.join(path)
+        raise StaleItemSpaceError(
+            f"{where}.{name}: a Reference set while ItemSpaces made with its old value exist in "
+            f"{', '.join(made)}; an exported model does not compute them again. Set the "
+            f"Reference before making ItemSpaces, delete them first (del Space[key]), or set it "
+            f"on a new instance of the model.")
 
 
 class BaseSpace(BaseParent):
@@ -82,6 +138,16 @@ class BaseSpace(BaseParent):
     # Instance variables
     _mx_is_cells_set: bool
     _mx_cells: dict
+
+    def __setattr__(self, name, value):
+        """Set an attribute. A Reference set on a static Space of a loaded model while
+        ItemSpaces made with its old value exist raises :exc:`StaleItemSpaceError` (see
+        ``_mx_check_reference_change``)."""
+        if name[:1] != '_' and not _mx_loading[0]:
+            path = _mx_static_path(self)
+            if path is not None and name not in self._mx_spaces:
+                _mx_check_reference_change(self, path, name)
+        object.__setattr__(self, name, value)
 
     @property
     def _cells(self):

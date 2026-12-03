@@ -1484,6 +1484,12 @@ def export_model(model, path, use_slots=True, locked_spaces=None):
       per domain, but a Cells that has read an earlier result keeps it.
       To calculate with other inputs, assign them on a new instance of the
       model class, ``type(mx_model)()``, before calculating.
+      An ItemSpace copies the References of its Space when it is made, so a
+      Reference assigned to a Space while ItemSpaces made from it (or from a
+      Space containing it) exist raises ``StaleItemSpaceError`` (a
+      ``RuntimeError``) naming them, instead of leaving them on the old value:
+      assign it before making ItemSpaces, delete them first, or assign it on a
+      new instance. ``collect()`` releases the ItemSpaces it makes.
 
     **__slots__**
 
