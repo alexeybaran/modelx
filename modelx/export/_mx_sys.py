@@ -69,8 +69,111 @@ class BaseModel(BaseParent):
         else:
             pickle_data = {}
 
-        for m_or_s in self._mx_walk():
-            m_or_s._mx_assign_refs(io_data, pickle_data)
+        _mx_loading[0] += 1     # References assigned while loading change nothing computed
+        try:
+            for m_or_s in self._mx_walk():
+                m_or_s._mx_assign_refs(io_data, pickle_data)
+        finally:
+            _mx_loading[0] -= 1
+        _mx_watch_static(self)
+
+    def __setattr__(self, name, value):
+        """A Reference set on a loaded model clears every computed value
+        (see :func:`_mx_clear_model`)."""
+        object.__setattr__(self, name, value)
+        if (name[:1] != '_' and not _mx_loading[0]
+                and name not in getattr(self, '_mx_spaces', (name,))):
+            # each static Space holds a copy of the model's References it reads
+            for space in self._mx_walk(skip_self=True):
+                if name in getattr(sys.modules[type(space).__module__],
+                                   '_v_model_refs_' + space._name, ()):
+                    object.__setattr__(space, name, value)
+            _mx_clear_model(self)
+
+
+# Models loading their References (BaseModel._mx_load_io): a Reference assigned meanwhile is
+# its initial value, not a change.
+_mx_loading = [0]
+
+
+def _mx_static_setattr(self, name, value):
+    """``__setattr__`` of a static Space of a loaded model: a Reference set clears every
+    computed value of the model (see :func:`_mx_clear_model`)."""
+    object.__setattr__(self, name, value)
+    if name[:1] != '_' and name not in self._mx_spaces:
+        _mx_clear_model(self._model)
+
+
+_mx_watched_classes = {}
+
+
+def _mx_watch_static(model):
+    """Give each static Space of ``model`` a subclass of its class that clears the model when a
+    Reference is set. Only static Spaces pay for the hook: the subclass reports the original class
+    as ``__class__``, so ItemSpaces (made by ``_mx_base.__class__(self)``) are of the original
+    class and their attribute sets stay plain. A class that cannot change (a compiled Space)
+    keeps its behaviour."""
+    for space in model._mx_walk(skip_self=True):
+        cls = type(space)
+        if cls in _mx_watched_classes.values():
+            continue
+        sub = _mx_watched_classes.get(cls)
+        if sub is None:
+            sub = type(cls.__name__, (cls,), {
+                '__slots__': (), '__module__': cls.__module__,
+                '__setattr__': _mx_static_setattr,
+                '__class__': property(lambda self, _c=cls: _c)})
+            _mx_watched_classes[cls] = sub
+        try:
+            space.__class__ = sub
+        except TypeError:
+            return
+
+
+def _mx_is_static(space):
+    """True if ``space`` is a static Space of a built model: each Space up to the model is its
+    parent's child Space of its name (not an ItemSpace, a Space in one, or one being built)."""
+    while True:
+        parent = getattr(space, '_parent', None)
+        if parent is None:
+            return False
+        children = getattr(parent, '_mx_spaces', None)
+        if children is None or children.get(space._name) is not space:
+            return False
+        if isinstance(parent, BaseModel):
+            return True
+        space = parent
+
+
+def _mx_clear_model(model):
+    """Forget every value computed in ``model``: Cells caches, ItemSpaces and collect()
+    results of every static Space. Called when a Reference of the loaded model is set (ALM fork,
+    PC3). An exported model has no dependency graph, so it clears everything that could depend
+    on the Reference, as live modelx would clear its dependents; values given as inputs
+    (``_mx_input_values``) are kept. Set References while no calculation runs."""
+    for space in model._mx_walk(skip_self=True):
+        lock = getattr(space, '_mx_lock', None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            names = getattr(sys.modules[type(space).__module__],
+                            '_v_cells_names_' + space._name, ())
+            for name in names:
+                cache = getattr(space, '_v_' + name, None)
+                if type(cache) is dict:
+                    cache.clear()
+                elif hasattr(space, '_has_' + name):
+                    object.__setattr__(space, '_has_' + name, False)
+                    object.__setattr__(space, '_v_' + name, None)
+            items = getattr(space, '_mx_itemspaces', None)
+            if items:
+                items.clear()
+            collect = getattr(space, '_mx_collect_cache', None)
+            if collect:
+                collect.clear()
+        finally:
+            if lock is not None:
+                lock.release()
 
 
 class BaseSpace(BaseParent):

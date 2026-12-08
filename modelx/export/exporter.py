@@ -743,7 +743,7 @@ class SpaceTranslator(ParentTranslator):
     class_template = textwrap.dedent("""\
 
     _v_cells_names_{name} = [{cells_name_list}]
-    _v_space_params_{name} = [{space_param_list}]{collect_ref_names}
+    _v_space_params_{name} = [{space_param_list}]{collect_ref_names}{model_ref_list}
 
 
     class _c_{name}(_mx_sys.BaseSpace):
@@ -889,6 +889,13 @@ class SpaceTranslator(ParentTranslator):
         _mx_m = ({axis}, _mx_h)
     _mx_c[None] = _mx_m
     """)
+
+    @staticmethod
+    def model_ref_list(space):
+        names = [k for k in SpaceTranslator.ref_names(None, space)
+                 if k not in space._impl.own_refs and k in space.model.refs
+                 and k not in space.spaces]
+        return '\n_v_model_refs_%s = %r' % (space.name, names) if names else ''
 
     @staticmethod
     def window_method(func, retention, locked, guard):
@@ -1416,6 +1423,9 @@ class SpaceTranslator(ParentTranslator):
             slots_decl=self.slots_decl(space, slot_names, class_names),
             cells_name_list=textwrap.indent(self.cells_name_list(space), ' ' * 4),
             space_param_list=textwrap.indent(self.space_param_list(space), ' ' * 4),
+            # References of the model that this Space reads as its own (set on the model,
+            # copied here when the model loads; see BaseModel.__setattr__)
+            model_ref_list=self.model_ref_list(space),
             collect_ref_names=collect_ref_names,
             space_assigns=textwrap.indent(self.space_assigns(space), ' ' * 8),
             space_dict=textwrap.indent(self.space_dict(space), ' ' * 8),

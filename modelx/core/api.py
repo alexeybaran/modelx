@@ -1477,13 +1477,16 @@ def export_model(model, path, use_slots=True, locked_spaces=None):
       in the original model's formulas.
 
     * The exported model does not track dependencies. Assigning a
-      Reference of a Space after values are calculated does not clear the
-      cached values that depend on it, as modelx does. This includes the
-      domain of a declared ``collect()``: ``collect()`` itself returns
-      the result for the domain it reads, because its results are cached
-      per domain, but a Cells that has read an earlier result keeps it.
-      To calculate with other inputs, assign them on a new instance of the
-      model class, ``type(mx_model)()``, before calculating.
+      Reference of a static Space or of the model after it is loaded
+      therefore clears every value the model has calculated: the caches of
+      all Cells, all ItemSpaces and all ``collect()`` results (values given
+      as inputs are kept). The next reads compute again with the new value,
+      as modelx would after clearing the dependents of the Reference; a
+      Reference of the model is also set on every Space that reads it. An
+      ItemSpace object held from before the change keeps its old values.
+      Assign References while no calculation runs. To calculate with other
+      inputs without losing the current values, assign them on a new
+      instance of the model class, ``type(mx_model)()``. (ALM fork.)
 
     **__slots__**
 
