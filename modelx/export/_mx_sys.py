@@ -117,16 +117,16 @@ def _mx_watch_static(model):
         cls = type(space)
         if cls in _mx_watched_classes.values():
             continue
-        sub = _mx_watched_classes.get(cls)
-        if sub is None:
-            sub = type(cls.__name__, (cls,), {
-                '__slots__': (), '__module__': cls.__module__,
-                '__setattr__': _mx_static_setattr,
-                '__class__': property(lambda self, _c=cls: _c)})
-            _mx_watched_classes[cls] = sub
         try:
+            sub = _mx_watched_classes.get(cls)
+            if sub is None:
+                sub = type(cls.__name__, (cls,), {
+                    '__slots__': (), '__module__': cls.__module__,
+                    '__setattr__': _mx_static_setattr,
+                    '__class__': property(lambda self, _c=cls: _c)})
+                _mx_watched_classes[cls] = sub
             space.__class__ = sub
-        except TypeError:
+        except TypeError:   # a compiled (extension or final) class
             return
 
 
