@@ -104,11 +104,32 @@ def _mx_static_setattr(self, name, value):
     already holds changes nothing."""
     same = getattr(self, name, _mx_unset) is value
     object.__setattr__(self, name, value)
-    if not same and name[:1] != '_' and name not in self._mx_spaces:
-        _mx_clear_model(self._model)
+    if not same and name[:1] != '_':
+        spaces = getattr(self, '_mx_spaces', None)     # None: an object being built
+        if spaces is not None and name not in spaces and _mx_is_static(self):
+            _mx_clear_model(self._model)
 
 
 _mx_watched_classes = {}
+
+
+def _mx_reported_class(cls):
+    """``__class__`` of a watched subclass: the generated class for the watched instances, the
+    real class for instances of a class derived from it."""
+    def get(self):
+        t = type(self)
+        return cls if _mx_watched_classes.get(cls) is t else t
+    return get
+
+
+def _mx_watched_reduce_ex(self, protocol):
+    """Pickle and copy a watched static Space as an instance of its generated class (the
+    watched subclass is private and cannot be found by name). A copy is not watched."""
+    rv = object.__reduce_ex__(self, protocol)
+    if (isinstance(rv, tuple) and len(rv) > 1 and isinstance(rv[1], tuple) and rv[1]
+            and rv[1][0] is type(self)):
+        rv = (rv[0], (self.__class__,) + rv[1][1:]) + rv[2:]
+    return rv
 
 
 def _mx_watch_static(model):
@@ -116,7 +137,10 @@ def _mx_watch_static(model):
     Reference is set. Only static Spaces pay for the hook: the subclass reports the original class
     as ``__class__``, so ItemSpaces (made by ``_mx_base.__class__(self)``) are of the original
     class and their attribute sets stay plain. A class that cannot change (a compiled Space)
-    keeps its behaviour."""
+    keeps its behaviour, and so does every Space of a compiled runtime (modelx-cython strips
+    the model's ``__setattr__``: a compiled model does not clear on a Reference set)."""
+    if '__setattr__' not in vars(BaseModel):
+        return
     for space in model._mx_walk(skip_self=True):
         cls = type(space)
         if cls in _mx_watched_classes.values():
@@ -127,7 +151,8 @@ def _mx_watch_static(model):
                 sub = type(cls.__name__, (cls,), {
                     '__slots__': (), '__module__': cls.__module__,
                     '__setattr__': _mx_static_setattr,
-                    '__class__': property(lambda self, _c=cls: _c)})
+                    '__reduce_ex__': _mx_watched_reduce_ex,
+                    '__class__': property(_mx_reported_class(cls))})
                 # code that reads the slots of type(space) (bind) sees the generated class's
                 sub.__slots__ = getattr(cls, '__slots__', ())
                 _mx_watched_classes[cls] = sub

@@ -52,3 +52,30 @@ def test_reference_change_clears(tmp_path, monkeypatch, use_slots, locked):
         assert fresh.S.g() == 12 and e.S.g() == 22
     finally:
         live.close()
+
+
+@pytest.mark.parametrize('use_slots', [True, False])
+def test_watched_space_class_pickle_and_copy(tmp_path, monkeypatch, use_slots):
+    """A static Space is watched through a private subclass: it reports, pickles and copies as
+    its generated class, and a class derived from type(space) stays itself."""
+    import copy
+    import pickle
+    name = f'clears_watched_{int(use_slots)}'
+    m = _build(name)
+    m.export(tmp_path / name, use_slots=use_slots)
+    m.close()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    e = importlib.import_module(name).mx_model
+    generated = e.S.__class__
+    assert type(e.S) is not generated and isinstance(e.S, generated)
+    assert type(e.S).__slots__ == getattr(generated, '__slots__', ())
+    assert type(e.S[4]) is generated                    # ItemSpaces are not watched
+    e.S.g()
+    for clone in (copy.copy(e.S), pickle.loads(pickle.dumps(e.S))):
+        assert type(clone) is generated and clone.r == 1
+    model = pickle.loads(pickle.dumps(e))
+    assert model.S.g() == 12 and model.U.v() == 24
+
+    class Derived(type(e.S)):
+        __slots__ = ()
+    assert Derived.__class__ is type and Derived(e).__class__ is Derived
