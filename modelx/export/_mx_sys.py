@@ -80,8 +80,9 @@ class BaseModel(BaseParent):
     def __setattr__(self, name, value):
         """A Reference set on a loaded model clears every computed value
         (see :func:`_mx_clear_model`)."""
+        same = getattr(self, name, _mx_unset) is value
         object.__setattr__(self, name, value)
-        if (name[:1] != '_' and not _mx_loading[0]
+        if (not same and name[:1] != '_' and not _mx_loading[0]
                 and name not in getattr(self, '_mx_spaces', (name,))):
             # each static Space holds a copy of the model's References it reads
             for space in self._mx_walk(skip_self=True):
@@ -94,13 +95,16 @@ class BaseModel(BaseParent):
 # Models loading their References (BaseModel._mx_load_io): a Reference assigned meanwhile is
 # its initial value, not a change.
 _mx_loading = [0]
+_mx_unset = object()
 
 
 def _mx_static_setattr(self, name, value):
     """``__setattr__`` of a static Space of a loaded model: a Reference set clears every
-    computed value of the model (see :func:`_mx_clear_model`)."""
+    computed value of the model (see :func:`_mx_clear_model`). Setting the object a Reference
+    already holds changes nothing."""
+    same = getattr(self, name, _mx_unset) is value
     object.__setattr__(self, name, value)
-    if name[:1] != '_' and name not in self._mx_spaces:
+    if not same and name[:1] != '_' and name not in self._mx_spaces:
         _mx_clear_model(self._model)
 
 

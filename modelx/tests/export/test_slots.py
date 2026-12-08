@@ -296,8 +296,8 @@ def test_inherited_parameters_are_declared(kitchen_sink_exports):
     that owns the formula.
     """
     _, slots = kitchen_sink_exports
-    child = type(slots.mx_model.Parent.Child)
-    grandchild = type(slots.mx_model.Parent.Child.GrandChild)
+    child = slots.mx_model.Parent.Child.__class__
+    grandchild = slots.mx_model.Parent.Child.GrandChild.__class__
 
     assert 'x' in child.__slots__
     assert set(('x', 'y', 'z')) <= set(grandchild.__slots__)
@@ -538,7 +538,7 @@ def test_private_parameter_name_is_mangled(tmp_path):
         parent.parameters = ('__x',)
 
         no_slots, slots = export_both(m, tmp_path, 'SlotsPrivate')
-        assert '_c_Parent__x' in type(slots.mx_model.Parent.Child).__slots__
+        assert '_c_Parent__x' in slots.mx_model.Parent.Child.__class__.__slots__
 
         for nomx in (no_slots.mx_model, slots.mx_model):
             assert nomx.Parent[5].Child is not None
@@ -594,7 +594,7 @@ def test_non_normalised_names_are_declared_as_stored(tmp_path):
         parent.parameters = (param_name,)
 
         no_slots, slots = export_both(m, tmp_path, 'SlotsUnicode')
-        declared = declared_slots(type(slots.mx_model.Parent.Child))
+        declared = declared_slots(slots.mx_model.Parent.Child.__class__)
         assert 'Rate' in declared
         assert 't' in declared
 

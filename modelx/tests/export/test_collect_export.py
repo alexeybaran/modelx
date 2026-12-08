@@ -94,7 +94,7 @@ def test_exported_collect_keeps_direct_itemspaces_separate(model, tmp_path, monk
     e.P._mx_itemspaces.clear()
     e.P._mx_itemspaces.update({(i, 1): item for i, item in items.items()})
     calls = []
-    cls = type(e.P)
+    cls = e.P.__class__
     original = cls._mx_collect_item
 
     def item(self, i, scen=1):
@@ -140,7 +140,7 @@ def test_exported_collect_releases_an_item_when_outputs_raise(model, tmp_path, m
     direct = e.P[3]
     expected = direct.pv()
     roots = []
-    cls = type(e.P)
+    cls = e.P.__class__
     original = cls._mx_collect_item
 
     def item(self, i, scen=1):
@@ -195,7 +195,7 @@ def test_exported_collect_releases_each_item_before_constructing_the_next(model,
     e = export(model, tmp_path, monkeypatch, use_slots=False)
     direct = e.P[7]
     roots = []
-    original = type(e.P)._mx_collect_item
+    original = e.P.__class__._mx_collect_item
 
     def item(self, i, scen=1):
         if roots:
@@ -204,7 +204,7 @@ def test_exported_collect_releases_each_item_before_constructing_the_next(model,
         roots.append(weakref.ref(result))
         return result
 
-    monkeypatch.setattr(type(e.P), '_mx_collect_item', item)
+    monkeypatch.setattr(e.P.__class__, '_mx_collect_item', item)
     was_enabled = gc.isenabled()
     gc.disable()
     try:
@@ -280,7 +280,7 @@ def test_parallel_export_overlaps_private_items_and_shares_locked_dependencies(
     direct = e.P[3]
     assert direct.cf(0) == 81.0
 
-    table_type = type(e.Shared.Table)
+    table_type = e.Shared.Table.__class__
     calls = []
     original_offset = table_type._f_offset
 
@@ -290,7 +290,7 @@ def test_parallel_export_overlaps_private_items_and_shares_locked_dependencies(
         return original_offset(item)
 
     monkeypatch.setattr(table_type, '_f_offset', offset)
-    original_outputs = type(e.P)._f_collect_outputs
+    original_outputs = e.P.__class__._f_collect_outputs
     barrier = threading.Barrier(4, timeout=5)
     threads = set()
     private_roots = []
@@ -306,7 +306,7 @@ def test_parallel_export_overlaps_private_items_and_shares_locked_dependencies(
         barrier.wait()
         return original_outputs(item)
 
-    monkeypatch.setattr(type(e.P), '_f_collect_outputs', outputs)
+    monkeypatch.setattr(e.P.__class__, '_f_collect_outputs', outputs)
     observed = e.P.collect()
     assert e.P.collect() is observed
     assert len(threads) == len(private_roots) == 4
@@ -332,7 +332,7 @@ def test_parallel_export_collect_same_key_shares_in_flight_result(model, tmp_pat
     release = threading.Event()
     waiting = threading.Event()
     created = []
-    space_type = type(e.P)
+    space_type = e.P.__class__
     make_item = space_type._mx_collect_item
 
     def item(space, i, scen=1):
@@ -367,7 +367,7 @@ def test_export_collect_error_allows_retry(workers, gil_enabled, model, tmp_path
     e = export(model, tmp_path, monkeypatch)
     e._mx_collect_workers = workers
     direct = e.P[3]
-    space_type = type(e.P)
+    space_type = e.P.__class__
     make_item = space_type._mx_collect_item
     original_outputs = space_type._f_collect_outputs
     roots = []
@@ -409,8 +409,8 @@ def test_parallel_export_collect_does_not_wait_with_the_model_lock(model, tmp_pa
     entered = threading.Event()
     ready_to_read = threading.Event()
     reading = threading.Event()
-    original_outputs = type(e.P)._f_collect_outputs
-    original_value = type(e.Shared).value
+    original_outputs = e.P.__class__._f_collect_outputs
+    original_value = e.Shared.__class__.value
 
     def outputs(item):
         if item.i == 3:
@@ -424,8 +424,8 @@ def test_parallel_export_collect_does_not_wait_with_the_model_lock(model, tmp_pa
         return original_value(space, i)
 
     monkeypatch.setattr(futures, 'Future', TimedFuture)
-    monkeypatch.setattr(type(e.P), '_f_collect_outputs', outputs)
-    monkeypatch.setattr(type(e.Shared), 'value', value)
+    monkeypatch.setattr(e.P.__class__, '_f_collect_outputs', outputs)
+    monkeypatch.setattr(e.Shared.__class__, 'value', value)
     with futures.ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(e.P.collect)
         assert entered.wait(5)
@@ -480,7 +480,7 @@ def test_custom_cache_key_can_reenter_collect_from_equality(model, tmp_path, mon
     collect_module = importlib.import_module(type(e).__module__.rsplit('.', 1)[0] + '._mx_collect')
     caller = threading.get_ident()
     build_threads = set()
-    make_item = type(e.P)._mx_collect_item
+    make_item = e.P.__class__._mx_collect_item
     reentries = []
 
     def item(space, i, scen=1):
@@ -498,7 +498,7 @@ def test_custom_cache_key_can_reenter_collect_from_equality(model, tmp_path, mon
                 reentries.append(e.P.collect(99))
             return self is other
 
-    monkeypatch.setattr(type(e.P), '_mx_collect_item', item)
+    monkeypatch.setattr(e.P.__class__, '_mx_collect_item', item)
     custom = Scenario(1)
     serial = e.P.collect(custom)
     assert build_threads == {caller}
@@ -599,24 +599,27 @@ def test_a_repeated_read_of_the_same_domain_tuple_is_not_normalized(tmp_path, mo
     assert r.sum.v == 6 and len(calls) == 1
     assert e.P.collect() is r and e.P.collect(1) is r and len(calls) == 1     # the same tuple, equal args
     assert e.P.collect(2).sum.v == 12 and len(calls) == 2                       # other args
-    e.P.keys = e.P.keys                                      # the same object again
+    e.P.keys = e.P.keys                                      # the same object again: no clear
     assert e.P.collect() is r and len(calls) == 2
-    e.P.keys = tuple([2, 4])                                 # an equal, new tuple: normalized, same result
-    assert e.P.collect() is r and len(calls) == 3
+    e.P.keys = tuple([2, 4])                                 # an equal, new tuple: a Reference set
+    r = e.P.collect()                                        # clears the model (ALM fork, PC3)
+    assert r.sum.v == 6 and len(calls) == 3
     assert e.P.collect() is r and len(calls) == 3
     e.P.keys = (2, 4, 5)                                     # another domain
     assert e.P.collect().sum.v == 11 and len(calls) == 4
     e.P.keys = [2, 4]                                        # not a tuple: normalized at every read
-    assert e.P.collect() is r and e.P.collect() is r and len(calls) == 6
+    r = e.P.collect()
+    assert r.sum.v == 6 and e.P.collect() is r and len(calls) == 6
     m.close()
 
 
-def test_reassigned_domain_does_not_clear_dependents_of_an_export(tmp_path, monkeypatch):
-    """The documented contract of an export (export_model): no dependency tracking.
+def test_reassigned_domain_clears_dependents_of_an_export(tmp_path, monkeypatch):
+    """The contract of an export in the ALM fork (export_model, PC3).
 
     Live modelx clears ``collect()`` and the Cells that read it when the domain Reference is
-    reassigned. In an export, ``collect()`` follows the domain it reads, a Cells that read an
-    earlier result keeps it, and a new model instance calculates with the inputs assigned to it.
+    reassigned. An export has no dependency graph, so a Reference set clears every computed
+    value of the model: a Cells that read an earlier result calculates again, and a new model
+    instance calculates with the inputs assigned to it.
     """
     m = mx.new_model()
     P = m.new_space('P', formula=lambda i: None, refs={'keys': (2, 4)})
@@ -632,8 +635,9 @@ def test_reassigned_domain_does_not_clear_dependents_of_an_export(tmp_path, monk
     assert e.S.total() == 6.0
     e.P.keys = (2, 4, 5)
     assert e.P.collect().sum.v == 11.0                       # collect() follows the domain
-    assert e.S.total() == 6.0                                # its dependent is not cleared
+    assert e.S.total() == 11.0                               # its dependent is cleared
     fresh = type(e)()
     fresh.P.keys = (2, 4, 5)
     assert fresh.S.total() == 11.0                           # a new instance with the new input
-    assert e.S.total() == 6.0
+    e.P.keys = (2, 4)
+    assert e.S.total() == 6.0 and fresh.S.total() == 11.0
