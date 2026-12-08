@@ -128,6 +128,8 @@ def _mx_watch_static(model):
                     '__slots__': (), '__module__': cls.__module__,
                     '__setattr__': _mx_static_setattr,
                     '__class__': property(lambda self, _c=cls: _c)})
+                # code that reads the slots of type(space) (bind) sees the generated class's
+                sub.__slots__ = getattr(cls, '__slots__', ())
                 _mx_watched_classes[cls] = sub
             space.__class__ = sub
         except TypeError:   # a compiled (extension or final) class
