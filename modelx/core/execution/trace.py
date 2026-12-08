@@ -225,6 +225,10 @@ class TraceManager:
             return
 
         keys = deque(obj.data)
+        if getattr(obj, 'retention', None) is not None:
+            # dropped values leave nodes without data (Cells.set_retention)
+            keys.extend(n[KEY] for n in list(self.tracegraph)
+                        if n[OBJ] is obj and n[KEY] not in obj.data)
         removed = set()
 
         while keys:

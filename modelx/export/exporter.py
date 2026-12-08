@@ -849,6 +849,86 @@ class SpaceTranslator(ParentTranslator):
 
     """)
 
+    # A Cells with a declared retention (Cells.set_retention): after a
+    # value is stored, the value ``window`` steps behind it on the axis is
+    # dropped unless it is a checkpoint; a dropped value is computed again
+    # when it is read. The hit path is one lookup, so that a value dropped
+    # by another thread between a test and a read cannot raise.
+    cache_method_window = textwrap.dedent("""\
+    def {name}(self, {params}):
+        try:
+            return self._v_{name}[{idx_args}]
+        except KeyError:
+            pass
+        {lock}{guard}val = self._f_{name}({args})
+        {indent}_mx_c = self._v_{name}
+        {indent}_mx_c[{idx_args}] = val
+        {indent}_mx_e = {evict_key}
+        {indent}if {not_kept}_mx_e in _mx_c:
+        {indent}    del _mx_c[_mx_e]
+        {indent}{strays}return val
+
+    """)
+
+    # One parameter only: the key None holds (the key stored last, the
+    # highest key stored). A value read again out of order (a re-read of a
+    # dropped value) stays until the next value is stored, then is dropped
+    # unless it is a checkpoint or within the window of the new key or of
+    # the highest one, so that at most one such value is kept.
+    window_strays = textwrap.dedent("""\
+    _mx_m = _mx_c.get(None)
+    if _mx_m is None:
+        _mx_m = ({axis}, {axis})
+    else:
+        _mx_p, _mx_h = _mx_m
+        if {axis} > _mx_h:
+            _mx_h = {axis}
+        if (_mx_p != _mx_h and {p_not_kept}not ({axis} - {w} < _mx_p <= {axis})
+                and not (_mx_h - {w} < _mx_p <= _mx_h) and _mx_p in _mx_c):
+            del _mx_c[_mx_p]
+        _mx_m = ({axis}, _mx_h)
+    _mx_c[None] = _mx_m
+    """)
+
+    @staticmethod
+    def window_method(func, retention, locked, guard):
+        params = func.params
+        axis = retention['axis']
+        if axis not in params:
+            raise ValueError("%s: retention axis %r is not a parameter"
+                             % (func.name, axis))
+        window, every = retention['window'], retention['every']
+        old = '(%s - %d)' % (axis, window)
+        if len(params) == 1:
+            evict_key = old
+        else:
+            evict_key = '(' + ', '.join(
+                old if p == axis else p for p in params) + ')'
+        not_kept = ('(%s - %d) %% %d != 0 and ' % (old, retention['offset'], every)
+                    if every else '')
+        if len(params) == 1:
+            p_not_kept = ('(_mx_p - %d) %% %d != 0 and ' % (retention['offset'], every)
+                          if every else '')
+            ind = ' ' * (8 if locked else 4)
+            strays = textwrap.indent(SpaceTranslator.window_strays.format(
+                axis=axis, w=window, p_not_kept=p_not_kept), ind).lstrip(' ')
+            strays += ind
+        else:
+            strays = ''
+        if locked:
+            lock = ('with self._mx_lock:\n'
+                    '        if {key} in self._v_{name}:\n'
+                    '            return self._v_{name}[{key}]\n'
+                    '        ').format(key=func.key_str, name=func.name)
+            indent = '    '
+        else:
+            lock, indent = '', ''
+            guard = guard.replace('\n' + ' ' * 8, '\n' + ' ' * 4)
+        return SpaceTranslator.cache_method_window.format(
+            name=func.name, params=func.param_str, args=func.arg_str,
+            idx_args=func.key_str, lock=lock, guard=guard, indent=indent,
+            evict_key=evict_key, not_kept=not_kept, strays=strays)
+
     itemspace_methods = textwrap.dedent("""\
     def _mx_copy_params(self, other):
     {param_copies}
@@ -1166,6 +1246,14 @@ class SpaceTranslator(ParentTranslator):
                 slot_names.append(value_attr)
                 cache_vars.append(
                     "self." + value_attr + " = {}")
+                cells_obj = space.cells.get(func.name)
+                retention = (cells_obj._impl.retention
+                             if cells_obj is not None else None)
+                if retention is not None:
+                    cache_methods.append(self.window_method(
+                        func, retention, locked,
+                        self.private_guard(space, func.arg_str)))
+                    continue
                 cache_methods.append((
                     self.cache_method_locked if locked
                     else self.cache_method).format(

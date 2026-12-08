@@ -665,6 +665,60 @@ class Cells(Interface, Mapping, Callable, NodeFactory):
             self._impl.spmgr.set_cache(self._impl, enable_cache)
 
     @property
+    def retention(self):
+        """The declared retention of this Cells, a dict, or ``None``.
+
+        See :meth:`set_retention`. Read by :func:`~modelx.export_model`
+        and modelx-cython; live modelx keeps every value as before.
+        """
+        r = self._impl.retention
+        return dict(r) if r is not None else None
+
+    def set_retention(self, window=None, every=None, offset=0, axis=None):
+        """Declare which values of a recursive Cells an exported or
+        compiled model keeps (experimental, ALM fork).
+
+        After the value at ``axis = t`` is stored, the value at
+        ``t - window`` (other arguments equal) is dropped unless
+        ``(t - window - offset) % every == 0`` (a checkpoint). A later
+        call for a dropped value computes it again from the formula, so
+        the formula must be a pure function of cached values: an
+        order-sensitive calculation (an optimisation, a draw) belongs in
+        a separate Cells, which keeps its values (only Cells declared
+        here drop values). ``window`` must be at least the largest lag
+        the formula reads (``t - 1`` needs 1), or each month recomputes
+        dropped ones. Dependents keep their values. Call with no
+        arguments to remove the declaration. Live modelx keeps every
+        value; the declaration is not saved by :func:`write_model`.
+
+        Args:
+            window(int): values kept behind the latest, at least 1.
+            every(int, optional): keep every ``every``-th value.
+            offset(int): the axis value of the first checkpoint.
+            axis(str, optional): the parameter that indexes the
+                recursion, by default the last parameter.
+        """
+        if window is None:
+            if every is not None or axis is not None:
+                raise ValueError("window is required")
+            self._impl.retention = None
+            return
+        params = self._impl.formula.parameters
+        if not params:
+            raise ValueError("%s has no parameter" % self.fullname)
+        if axis is None:
+            axis = params[-1]
+        elif axis not in params:
+            raise ValueError("%s has no parameter %r" % (self.fullname, axis))
+        for name, v in (('window', window), ('every', every), ('offset', offset)):
+            if v is not None and (type(v) is not int or (name != 'offset' and v < 1)):
+                raise ValueError("%s must be a positive int, got %r" % (name, v))
+        if not self._impl.is_cached:
+            raise ValueError("%s is not cached" % self.fullname)
+        self._impl.retention = {
+            'window': window, 'every': every, 'offset': offset, 'axis': axis}
+
+    @property
     def value(self):
         """Get, set, delete the scalar value.
         The cells must be a scalar cells.
@@ -850,7 +904,8 @@ class CellsImpl(*_cells_impl_base):
         "formula",
         "data",
         "input_keys",
-        "is_cached"
+        "is_cached",
+        "retention"
     ) + get_mixin_slots(*_cells_impl_base)
 
     def __init__(
@@ -903,8 +958,10 @@ class CellsImpl(*_cells_impl_base):
 
             if base:
                 self.is_cached = base.is_cached
+                self.retention = getattr(base, 'retention', None)
             else:
                 self.is_cached = is_cached
+                self.retention = None
 
             # Set data
             self.data = {}
@@ -989,9 +1046,29 @@ class CellsImpl(*_cells_impl_base):
 
     def on_eval_formula(self, key):
         if self.is_cached:
-            return self._store_value(key, self.altfunc(*key))
+            value = self._store_value(key, self.altfunc(*key))
+            if self.retention is not None:
+                self._drop_behind(key)
+            return value
         else:
             return self.altfunc(*key)
+
+    def _drop_behind(self, key):
+        """Retention (experimental): drop the value ``window`` behind ``key``
+        on the axis unless it is a checkpoint or an input. Its TraceGraph node
+        and edges stay ("hollow"), so a change to a precedent still clears its
+        dependents; a later read computes it again."""
+        r = self.retention
+        i = self.formula.parameters.index(r['axis'])
+        t = key[i]
+        if type(t) is not int:
+            return
+        old = t - r['window']
+        if r['every'] and (old - r['offset']) % r['every'] == 0:
+            return
+        okey = key[:i] + (old,) + key[i + 1:]
+        if okey in self.data and okey not in self.input_keys:
+            del self.data[okey]
 
     def get_value(self, args, kwargs=None):
         node = get_node(self, args, kwargs)
@@ -1086,7 +1163,7 @@ class CellsImpl(*_cells_impl_base):
     # Clear value
 
     def on_clear_trace(self, key):
-        del self.data[key]
+        self.data.pop(key, None)    # a dropped value leaves a node without data
         if key in self.input_keys:
             self.input_keys.remove(key)
 
@@ -1095,7 +1172,9 @@ class CellsImpl(*_cells_impl_base):
             self.clear_value_at(key, clear_input)
 
     def clear_value_at(self, key, clear_input=True):
-        if self.has_node(key):
+        if self.has_node(key) or (
+                self.retention is not None
+                and key_to_node(self, key) in self.model.tracegraph):
             if clear_input or (key not in self.input_keys):
                 self.model.clear_with_descs(key_to_node(self, key))
 
