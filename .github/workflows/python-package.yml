@@ -5,11 +5,14 @@ name: Python package
 
 on:
   push:
-    branches: [ main ]
+    branches: [ 'verify/fast-execution-b87f59f7' ]
   pull_request:
     # feature/**: an intermediate branch that collects the pull requests of one
     # piece of work, and then goes into main as a single pull request
     branches: [ main, 'feature/**' ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
