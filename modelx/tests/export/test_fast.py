@@ -147,3 +147,15 @@ def test_referenced_parameterized_space_is_shared():
             assert not hasattr(m.Projection, "_mx_lock")
             assert m.Scenario[1]._mx_lock is m._mx_lock
             assert m.Projection[2].Child.lookup[1].rate(3) == 4
+
+
+def test_object_columns_and_references_share_a_detached_copy():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("Data")
+        row = ["original"]
+        space.df = pd.DataFrame({"x": [row]})
+        space.row_object = row
+        with model.execution("fast") as m:
+            assert m.Data.df.at[0, "x"] is m.Data.row_object
+            m.Data.row_object.append("edit")
+            assert space.row_object == ["original"]
