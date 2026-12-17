@@ -53,7 +53,7 @@ def test_basiclife_and_savings(basiclife_and_savings):
     if arg:
         pd.testing.assert_frame_equal(
             source.Projection[arg].result_pv(),
-            source.Projection[arg].result_pv()
+            target.Projection[arg].result_pv()
         )
 
 
@@ -115,7 +115,7 @@ def test_annuallife(tmp_path_factory):
         model.close()
 
 
-def test_annuallife_threaded(tmp_path_factory):
+def test_annuallife_threaded(tmp_path_factory, monkeypatch):
     """TradLife_A with its shared Spaces locked, run from a thread pool.
 
     Every model point shares InputData, Economic, Assumptions, PolicyAttrs and
@@ -136,10 +136,11 @@ def test_annuallife_threaded(tmp_path_factory):
     model.export(nomx_dir, locked_spaces=locked)
 
     points = list(range(0, 300, 10))
-    try:
-        sys.path.insert(0, str(tmp))
-        nomx = importlib.import_module(name + '_nomx').mx_model
-        assert nomx.InputData._mx_lock is nomx._mx_lock
+
+    def check(nomx):
+        # Economic and CommTable are shared despite being parameterized.
+        for helper in locked:
+            assert getattr(nomx, helper)._mx_lock is nomx._mx_lock
 
         loads = []
         cls = type(nomx.InputData)
@@ -149,7 +150,7 @@ def test_annuallife_threaded(tmp_path_factory):
             loads.append(threading.get_ident())
             return orig(self)
 
-        cls._f_input_workbook = counted
+        monkeypatch.setattr(cls, '_f_input_workbook', counted)
 
         def run(chunk):
             return {i: nomx.Projection[i].pv_net_cf(0) for i in chunk}
@@ -163,6 +164,12 @@ def test_annuallife_threaded(tmp_path_factory):
         assert len(loads) == 1
         for i in points:
             assert math.isclose(model.Projection[i].pv_net_cf(0), results[i])
+
+    try:
+        sys.path.insert(0, str(tmp))
+        check(importlib.import_module(name + '_nomx').mx_model)
+        with model.execution('fast') as fast:
+            check(fast)
     finally:
         sys.path.pop(0)
         model.close()

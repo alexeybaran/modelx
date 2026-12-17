@@ -560,6 +560,33 @@ class Model(IOSpecOperation, EditableParent):
                     backup=backup, log_input=log_input,
                     compression=compression, compresslevel=compresslevel)
 
+    def execution(self, mode, *, use_slots=True):
+        """Return a context manager for an in-memory export of this Model.
+
+        Use the returned model to calculate with a separate cache::
+
+            with model.execution("fast") as fast:
+                result = fast.Projection[0].result_cf()
+
+        The original model keeps its dependency graph and normal behaviour.
+        Each entry takes a new snapshot of the formulas and references.
+        The formula limitations of :func:`modelx.export_model` apply.
+        Static top-level Spaces and those referenced by other top-level
+        trees are locked automatically, including their descendants.
+        Assign distinct ItemSpaces to independent workers and finish
+        their work before deleting items. Arbitrary Python side effects
+        and indirect access to shared state require external coordination.
+
+        The default slotted classes use the optional CPython accelerator
+        when installed. With ``use_slots=False``, the generated Python
+        wrappers are used instead. Macros are methods of the returned
+        object. Its path is the source model's path or the current working
+        directory for an unsaved model. The snapshot is independent and
+        remains alive as long as references to it are held.
+        """
+        from modelx.export.fast import execution
+        return execution(self, mode, use_slots)
+
     def export(self, path, use_slots=True, locked_spaces=None):
         """Export the model as a Python package.
 

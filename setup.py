@@ -6,10 +6,12 @@ https://github.com/pypa/sampleproject
 """
 
 # Always prefer setuptools over distutils
-from setuptools import setup, find_packages
+from setuptools import Extension, setup, find_packages
 # To use a consistent encoding
 from codecs import open
-from os import path
+from os import environ, path
+import sys
+import sysconfig
 
 DISTNAME = 'modelx'
 LICENSE = 'LGPLv3'
@@ -55,8 +57,20 @@ version_line = list(
 # finishing its installation
 VERSION = get_version(eval(version_line.split('=')[-1]))
 
+# Wheels for older and non-CPython interpreters use the Python wrappers.
+# Allow release builders to publish a universal fallback as well.
+ext_modules = []
+if (sys.implementation.name == 'cpython' and sys.version_info >= (3, 12)
+        and environ.get('MODELX_PURE_PYTHON') != '1'):
+    # Free-threaded Windows builds need this macro supplied by the build tool.
+    macros = [('Py_GIL_DISABLED', '1')] if sysconfig.get_config_var('Py_GIL_DISABLED') else []
+    ext_modules.append(Extension(
+        'modelx.export._fastcache', ['modelx/export/_fastcache.c'],
+        define_macros=macros, optional=True))
+
 setup(
     name=DISTNAME,
+    ext_modules=ext_modules,
     version=VERSION,
     description=DESCRIPTION,
     long_description=LONG_DESCRIPTION,

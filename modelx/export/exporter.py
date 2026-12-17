@@ -731,6 +731,11 @@ class SpaceTranslator(ParentTranslator):
 
         return '\n'.join(defs)
 
+    @staticmethod
+    def _transform(source, cells, cacheless):
+        trans = FormulaTransformer(source, cells, cacheless)
+        return trans.func_attrs, trans.transformed.code
+
     def _get_class_def(self, space: BaseSpace):
 
         # Generate source.
@@ -757,7 +762,8 @@ class SpaceTranslator(ParentTranslator):
 
         cacheless = set(k for k, v in space.cells.items() if v.is_cached == False)
 
-        trans = FormulaTransformer(source, cells, cacheless)
+        attrs_by_name, methods = self._transform(
+            source, frozenset(cells), frozenset(cacheless))
 
         locked = space.fullname in self.locked_spaces
 
@@ -769,7 +775,7 @@ class SpaceTranslator(ParentTranslator):
         # and a parameter (fumitoh/modelx#302), and the exporter leaves out
         # such a Reference.
         class_names = {'__init__', '_mx_assign_refs', '_mx_copy_refs'}
-        for name in trans.func_attrs:
+        for name in attrs_by_name:
             name = normalize(name)
             class_names.add(name)                   # the Cells method
             if name not in cacheless:
@@ -783,7 +789,7 @@ class SpaceTranslator(ParentTranslator):
 
         cache_vars = []
         cache_methods = []
-        for func in trans.func_attrs.values():
+        for func in attrs_by_name.values():
             if func.name in cacheless:
                 continue
             elif len(func.params) > 0:
@@ -877,7 +883,7 @@ class SpaceTranslator(ParentTranslator):
             ref_copies=textwrap.indent(
                 self.ref_copies(space), ' ' * 8),
             ref_assigns=textwrap.indent(self.ref_assigns(space), ' ' * 8),
-            methods=textwrap.indent(trans.transformed.code, ' ' * 4),
+            methods=textwrap.indent(methods, ' ' * 4),
             cache_methods=textwrap.indent(''.join(cache_methods), ' ' * 4),
             itemspace_methods=textwrap.indent(itemspace_methods, ' ' * 4),
             getitem=textwrap.indent(getitem, ' ' * 4),

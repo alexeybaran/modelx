@@ -51,6 +51,11 @@ jobs:
 #        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 #        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
 #        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+    - name: Build and import the native cache
+      if: matrix.python-version.py != '3.10' && matrix.python-version.py != '3.11'
+      run: |
+        python -m pip install --no-deps -e .
+        python -c "import modelx.export._fastcache"
     - name: Test with pytest
       run: |
         pytest modelx/tests/
@@ -72,6 +77,10 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements-freethreaded.txt
+    - name: Build and import the free-threaded native cache
+      run: |
+        python -m pip install --no-deps -e .
+        python -c "import modelx.export._fastcache"
     - name: Test the exported models with pytest
       run: |
         pytest modelx/tests/export --deselect modelx/tests/export/test_lifelib.py::test_assets
