@@ -577,6 +577,13 @@ class Model(IOSpecOperation, EditableParent):
         their work before deleting items. Arbitrary Python side effects
         and indirect access to shared state require external coordination.
 
+        With the GIL disabled, shared cached Cells returning a pandas
+        DataFrame, Series or Index directly, and direct references to
+        these objects, provide a private copy per reading thread. The
+        shared formula still runs once. Budget for these copies and
+        the serialized snapshot. Treat inputs as read-only. This does
+        not isolate tables inside arbitrary containers or global state.
+
         The default slotted classes use the optional CPython accelerator
         when installed. With ``use_slots=False``, the generated Python
         wrappers are used instead. Macros are methods of the returned

@@ -1,6 +1,8 @@
 """Run the same formulas from a package and an in-memory execution view."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import sys
+from threading import Barrier
 
 import pandas as pd
 import pytest
@@ -159,3 +161,87 @@ def test_object_columns_and_references_share_a_detached_copy():
             assert m.Data.df.at[0, "x"] is m.Data.row_object
             m.Data.row_object.append("edit")
             assert space.row_object == ["original"]
+
+
+def _check_table_workers(read):
+    """Keep all objects alive, including those from the previous pool."""
+    rows = []
+    for _ in range(2):
+        gate = Barrier(2)
+
+        def worker():
+            gate.wait(timeout=10)
+            return read()
+
+        with ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(worker) for _ in range(2)]
+            rows.extend(f.result() for f in futures)
+    rows.append(read())
+    expected = 1 if getattr(sys, "_is_gil_enabled", lambda: True)() else len(rows)
+    for column in zip(*rows):
+        assert len({id(obj) for obj in column}) == expected
+    for frame, *_ in rows:
+        assert frame.loc[("F", 40), "qx"] == 0.03
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_shared_pandas_cells(use_slots):
+    with closing(mx.new_model()) as model:
+        data = model.new_space("Data")
+        data.pd = pd
+        data.loads = []
+        projection = model.new_space("Projection", formula="lambda i: None")
+        projection.data = data
+
+        @mx.defcells(space=data)
+        def rates():
+            loads.append(1)
+            idx = pd.MultiIndex.from_product([["F", "M"], [40]])
+            return pd.DataFrame({"qx": [0.03, 0.04]}, index=idx)
+
+        @mx.defcells(space=data)
+        def column(name="qx"):
+            return rates()[name]
+
+        @mx.defcells(space=data)
+        def labels():
+            return rates().index
+
+        projection.read_rates = data.rates
+        with model.execution("fast", use_slots=use_slots) as m:
+            held = m.Projection[1]
+            bound = held.read_rates
+
+            def read():
+                assert bound.__self__ is held.data is m.Data
+                frame = bound()
+                assert frame is m.Data.rates() is m.Data._cells["rates"]()
+                series = held.data.column()
+                assert series is m.Data.column("qx") is m.Data.column(name="qx")
+                return (frame, frame.index, frame.columns, series,
+                        series.index, m.Data.labels())
+
+            _check_table_workers(read)
+            assert m.Data.loads == [1]
+            assert m.Projection[1] is held
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_shared_pandas_reference(use_slots):
+    with closing(mx.new_model()) as model:
+        data = model.new_space("Data")
+        idx = pd.MultiIndex.from_product([["F", "M"], [40]])
+        original = pd.DataFrame({"qx": [0.03, 0.04]}, index=idx)
+        data.rates = original
+        projection = model.new_space("Projection", formula="lambda i: None")
+        projection.ref = original
+        with model.execution("fast", use_slots=use_slots) as m:
+            held = m.Projection[1]
+
+            def read():
+                frame = m.Data.rates
+                assert frame is m.Data.rates is held.ref
+                assert frame is not original
+                return frame, frame.index, frame.columns
+
+            _check_table_workers(read)

@@ -1,9 +1,10 @@
 """Build an export-compatible model in memory, without importing a package."""
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from types import SimpleNamespace
 import pickle
+import sys
 import threading
 
 from . import _mx_sys
@@ -65,6 +66,69 @@ def _shared_spaces(model):
     return resolve_locked_spaces(model, shared)
 
 
+class _ThreadTable(threading.local):
+    """One immutable snapshot, materialized once in each reading thread."""
+
+    def __init__(self, payload):
+        self.value = pickle.loads(payload)
+
+
+def _free_threaded():
+    return hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+
+
+def _is_table(value):
+    pd = sys.modules.get('pandas')
+    return pd is not None and isinstance(value, (pd.DataFrame, pd.Series, pd.Index))
+
+
+def _snapshot(formula):
+    @wraps(formula)
+    def evaluate(*args, **kwargs):
+        result = formula(*args, **kwargs)
+        if _is_table(result):
+            # Seal the table under the export lock, before any worker sees it.
+            return _ThreadTable(pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
+        return result
+    return evaluate
+
+
+def _local_result(method):
+    @wraps(method)
+    def read(*args, **kwargs):
+        result = method(*args, **kwargs)
+        return result.value if type(result) is _ThreadTable else result
+    return read
+
+
+def _table_ref(name, member, table):
+    """Keep the original slot or dict entry for explicit overrides."""
+    def read(obj):
+        value = member.__get__(obj) if member else vars(obj)[name]
+        return table.value if value is table else value
+
+    def assign(obj, value):
+        # ItemSpace construction copies a reference from the current thread.
+        if value is table.value:
+            value = table
+        if member:
+            member.__set__(obj, value)
+        else:
+            vars(obj)[name] = value
+
+    return property(read, assign)
+
+
+def _isolate_refs(obj, tables):
+    cls = type(obj)
+    for name in vars(cls).get('__slots__') or vars(obj):
+        value = getattr(obj, name, None)
+        table = tables.get(id(value))
+        if table is not None:
+            setattr(cls, name, _table_ref(name, vars(cls).get(name), table))
+            setattr(obj, name, value)
+
+
 def _classes(parent, data, use_slots, locked):
     """Link child namespaces exactly where the package would import them."""
     ns = {'__name__': __name__, '_mx_sys': _runtime}
@@ -78,12 +142,20 @@ def _classes(parent, data, use_slots, locked):
     for name, space in parent.spaces.items():
         cls = ns[SPACE_CLS_PREFIX + normalize(name)]
         cls._mx_cell_names = ns['_v_cells_names_' + normalize(name)]
-        if cached is not None and use_slots:
-            for key, cell in space.cells.items():
-                if cell.is_cached:
-                    attr = normalize(key)
-                    setattr(cls, attr, cached(cls, getattr(cls, attr),
-                                              space.fullname in locked))
+        shared = space.fullname in locked
+        isolate = shared and _free_threaded()
+        for key, cell in space.cells.items():
+            if not cell.is_cached:
+                continue
+            attr = normalize(key)
+            method = getattr(cls, attr)
+            if cached is not None and use_slots:
+                method = cached(cls, method, shared)
+            if isolate:
+                formula = '_f_' + attr
+                setattr(cls, formula, _snapshot(getattr(cls, formula)))
+                method = _local_result(method)
+            setattr(cls, attr, method)
     return SimpleNamespace(**ns)
 
 
@@ -100,8 +172,17 @@ def _build(model, use_slots):
     io = {k: s.value for k, s in data.iospecs.items()}
     inputs, values = pickle.loads(pickle.dumps((io, data.pickle_data),
                                                protocol=pickle.HIGHEST_PROTOCOL))
+    tables = {}
+    if _free_threaded():
+        for value in (*inputs.values(), *values.values()):
+            if _is_table(value):
+                table = _ThreadTable(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
+                table.value = value  # Preserve aliases in the initial input graph.
+                tables[id(value)] = table
     for obj in result._mx_walk():
         obj._mx_assign_refs(inputs, values)
+        if tables:
+            _isolate_refs(obj, tables)
     if model.macros:
         macros = {MODEL_VAR: result, normalize(model.name): result}
         exec(MacroTranslator(model).macro_defs, macros)
