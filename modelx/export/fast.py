@@ -1,9 +1,9 @@
 """Build an export-compatible model in memory, without importing a package."""
 from contextlib import contextmanager
 from functools import lru_cache
-from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+import pickle
 import threading
 
 from . import _mx_sys
@@ -95,9 +95,11 @@ def _build(model, use_slots):
     exec(compile(source, '<modelx %s>' % model.name, 'exec'), ns)
     result = ns[SPACE_CLS_PREFIX + normalize(model.name)]()
     result.path = model.path if model.path is not None else Path.cwd()
-    # Copy in one operation to preserve aliases between references.
-    inputs, values = deepcopy(({k: s.value for k, s in data.iospecs.items()},
-                               data.pickle_data))
+    # DataFrame.__deepcopy__ can leave mutable objects in object columns
+    # shared with the source. A single pickle preserves reference aliases.
+    io = {k: s.value for k, s in data.iospecs.items()}
+    inputs, values = pickle.loads(pickle.dumps((io, data.pickle_data),
+                                               protocol=pickle.HIGHEST_PROTOCOL))
     for obj in result._mx_walk():
         obj._mx_assign_refs(inputs, values)
     if model.macros:
