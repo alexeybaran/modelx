@@ -15,6 +15,7 @@
 """Layout and reference rules shared by Fast and standalone export."""
 import collections
 import builtins
+import inspect
 import sys
 import types
 import unicodedata
@@ -121,6 +122,27 @@ def normalize(name):
 
 def public_names(mapping):
     return [name for name in mapping if not name.startswith("_")]
+
+
+def item_unpack(total, required):
+    if total == required == 1:
+        return "never"
+    return "always" if required > 1 else "tuple"
+
+
+def macro_definitions(model):
+    definitions = []
+    for name, macro in model.macros.items():
+        formula = macro.formula
+        if formula and formula.source:
+            definitions.append(formula.source)
+        else:
+            try:
+                signature = inspect.signature(formula.func if formula else lambda: None)
+            except (TypeError, ValueError):
+                signature = "()"
+            definitions.append(f"def {name}{signature}:\n    pass")
+    return "\n\n".join(definitions)
 
 
 def describe_reference(parent, value):

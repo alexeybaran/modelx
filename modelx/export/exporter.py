@@ -17,7 +17,6 @@ import pathlib
 import sys
 import textwrap
 import pprint
-import inspect
 try:
     from functools import cached_property
 except ImportError:     # - Python 3.7
@@ -30,7 +29,7 @@ from modelx.core.model import Model
 from modelx.core.space import BaseSpace
 from modelx.core.cells import Cells
 from modelx.serialize.ziputil import write_str_utf8, copy_file
-from ._structure import (describe_reference, normalize, public_names,
+from ._structure import (describe_reference, item_unpack, macro_definitions, normalize, public_names,
                          relative_copy, resolve_locked_spaces)
 
 from .transformer import (
@@ -709,12 +708,10 @@ class SpaceTranslator(ParentTranslator):
                 '__call__', '__getitem__', '__delitem__'])
 
             # How to pass args from __getitem__ to __call__
-            if len(attrs.params) == len(attrs.required_params) == 1:
-                getitem = self.getitem_asis
-            elif len(attrs.required_params) > 1:
-                getitem = self.getitem_unpack
-            else:
-                getitem = self.getitem_select
+            getitem = {
+                "never": self.getitem_asis, "always": self.getitem_unpack,
+                "tuple": self.getitem_select,
+            }[item_unpack(len(attrs.params), len(attrs.required_params))]
 
             itemspace_methods = (
                 self.itemspace_methods_locked if locked
@@ -886,24 +883,5 @@ class MacroTranslator:
     
     @cached_property
     def macro_defs(self):
-        """Generate function definitions for all macros"""
-        result = []
-        for name, macro in self.model.macros.items():
-            # Get the source code of the macro's formula
-            formula = macro.formula
-            if formula and formula.source:
-                result.append(formula.source)
-            else:
-                # If no source, create a stub with original signature
-                try:
-                    sig = inspect.signature(formula.func if formula else lambda: None)
-                    result.append(f"def {name}{sig}:\n    pass")
-                except (ValueError, TypeError):
-                    # Fallback if signature inspection fails
-                    # Note: This creates a parameter-less stub, which may not match
-                    # the original function signature. This is a known limitation
-                    # when source code is unavailable (e.g., in REPL contexts).
-                    result.append(f"def {name}():\n    pass")
-        
-        return "\n\n".join(result)
+        return macro_definitions(self.model)
 
