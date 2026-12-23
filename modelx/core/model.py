@@ -560,6 +560,45 @@ class Model(IOSpecOperation, EditableParent):
                     backup=backup, log_input=log_input,
                     compression=compression, compresslevel=compresslevel)
 
+    def execution(self, mode, *, use_slots=True):
+        """Return a context manager for an independent execution snapshot.
+
+        Use the returned model to calculate with a separate cache::
+
+            with model.execution("fast") as fast:
+                result = fast.Projection[0].result_cf()
+
+        The original model keeps its dependency graph and normal behaviour.
+        Each entry takes a new snapshot of the formulas and references.
+        The formula limitations of :func:`modelx.export_model` apply.
+        Static top-level Spaces and those referenced by other top-level
+        trees are locked automatically, including their descendants.
+        Assign distinct ItemSpaces to independent workers and finish
+        their work before deleting items. Arbitrary Python side effects
+        and indirect access to shared state require external coordination.
+
+        With the GIL disabled, shared cached Cells returning a pandas
+        DataFrame, Series or Index directly, and direct references to
+        these objects, provide a private copy per reading thread. The
+        shared formula still runs once. A Cell forwarding one of these tables
+        preserves its identity within the reading thread. Budget for the copies and
+        the serialized snapshot. Treat inputs as read-only. This does
+        not isolate tables inside arbitrary containers or global state.
+
+        Fast reuses the original Python code for formulas whose bindings and
+        signatures can be preserved. Other formulas use export's scoped
+        translation with Fast's caches. Formula functions and result stores
+        are initialized when a Space first calculates a Cell. Fast captures
+        ordinary Python builtin bindings when it prepares a view.
+        Macros are available on the returned object and in its
+        ``_mx_macros`` mapping, which also includes macros whose names are
+        already model attributes. Its path is the source model's path or the
+        current working directory for an unsaved model. The snapshot is
+        independent and remains alive as long as references to it are held.
+        """
+        from modelx.export.fast import execution
+        return execution(self, mode, use_slots)
+
     def export(self, path, use_slots=True, locked_spaces=None):
         """Export the model as a Python package.
 
@@ -1333,6 +1372,28 @@ class ModelImpl(*_model_impl_base):
             )
 
     def set_attr(self, name, value, refmode=None):
+        """Implementation of attribute setting
+
+        ``model.name = value`` by user script
+        Called from ``Model.__setattr__``, and from ``new_pandas``,
+        ``new_module`` and ``new_excel_range`` of the model.
+
+        A name that starts with an underscore is refused, as a Space
+        refuses it (fumitoh/modelx#303): no writer saves a Reference of
+        the model with such a name, and the exporter leaves it out. The
+        ``__builtins__`` that ``__init__`` puts among the References
+        cannot be rebound here either.
+
+        Only the underscore is tested, not ``is_valid_name``. A keyword
+        and a name that is not an identifier, which a Space refuses too,
+        are still accepted: a saved model can hold a Reference named with
+        a keyword, and ``read_model`` sets it through this method.
+        """
+        # The three methods pass on any name that the caller gives, so it
+        # may not be a str.
+        if isinstance(name, str) and name.startswith("_"):
+            raise ValueError("Invalid name '%s'" % name)
+
         if name in self.spaces:
             raise KeyError("Space named '%s' already exist" % self.name)
         elif name in self._macros:

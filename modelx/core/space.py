@@ -60,7 +60,8 @@ from modelx.core.cells import (
     DynamicCellsImpl,
     shareable_parameters,
 )
-from modelx.core.util import AutoNamer, is_valid_name, get_module
+from modelx.core.util import (
+    AutoNamer, is_valid_name, check_param_names, get_module)
 
 
 class ParamFunc(Formula):
@@ -146,9 +147,32 @@ class BaseSpace(BaseParent, NodeFactory):
 
     @property
     def _direct_bases(self):
-        """Directly inherited base classes"""
-        return get_interface_list(
-            self._impl.spmgr.get_direct_bases(self._impl))
+        """List of the Spaces given as the bases of this Space, in order.
+
+        For a UserSpace, these are the Spaces passed to
+        :meth:`~UserSpace.add_bases` or to the ``bases`` parameter of
+        :meth:`~UserSpace.new_space`, in the order they were added.
+        :attr:`bases` is the full method resolution order instead:
+        for ``Derived`` with the bases ``Base1`` and ``Base2``, where
+        ``Base1`` has the base ``Base0``, ``_direct_bases`` lists
+        ``Base1`` and ``Base2``, and :attr:`bases` lists ``Base1``,
+        ``Base0`` and ``Base2``.
+
+        An ItemSpace or a DynamicSpace has one base, the UserSpace
+        whose members it has, so ``_direct_bases`` equals
+        :attr:`bases` there: ``P[1]._direct_bases`` lists ``P``, and
+        ``P[1].Child._direct_bases`` lists ``P.Child``.
+
+        Returns:
+            list of :class:`UserSpace`: A new list on each call.
+
+        .. versionchanged:: 0.34.0
+            On an ItemSpace or a DynamicSpace it returns the same list
+            as :attr:`bases`. On 0.33 it gave bases of other Spaces:
+            for ``P`` with the bases ``Base1`` and ``Base2``,
+            ``P[1].Child._direct_bases`` listed ``Base1`` and ``Base2``.
+        """
+        return get_interface_list(self._impl.direct_bases)
 
     def _is_base(self, other):
         """True if the space is a base space of ``other``, False otherwise."""
@@ -157,18 +181,6 @@ class BaseSpace(BaseParent, NodeFactory):
     def _is_sub(self, other):
         """True if the space is a sub space of ``other``, False otherwise."""
         return self._impl.is_sub(other._impl)
-
-    def _is_static(self):
-        """True if the space is a static space, False if dynamic."""
-        return isinstance(self._impl, UserSpaceImpl)
-
-    def _is_root(self):
-        """True if ths space is a dynamic space, False otherwise."""
-        return isinstance(self._impl, ItemSpaceImpl)
-
-    def _is_dynamic(self):
-        """True if the space is in a dynamic space, False otherwise."""
-        return self._impl.is_dynamic()
 
     @property
     def cells(self):
@@ -1747,16 +1759,20 @@ class ItemSpaceParent(NodeFactoryImpl, AlteredFunction):
             if self.formula is not None:
                 self.del_formula()
         else:
-            if self.formula is None:
-                if isinstance(formula, ParamFunc):
-                    self.formula = formula
-                else:
-                    self.formula = ParamFunc(formula, name="_formula")
+            # A ParamFunc is reused as it is: an ItemSpace and a copy of a
+            # Space get the formula object of their source, which was
+            # checked when it was made. A new one is made and checked before
+            # the old one is deleted, so that a formula that is refused or
+            # fails to parse leaves the Space as it was.
+            if not isinstance(formula, ParamFunc):
+                formula = ParamFunc(formula, name="_formula")
+                check_param_names(formula.parameters, self)
 
-                self.is_altfunc_updated = False
-            else:
+            if self.formula is not None:
                 self.del_formula()
-                self.set_formula(formula)
+
+            self.formula = formula
+            self.is_altfunc_updated = False
 
     def del_formula(self):
         """Delete formula
@@ -2032,6 +2048,11 @@ class BaseSpaceImpl(*_base_space_impl_base):
         """Return an iterator over direct base spaces"""
         spaces = self.spmgr.get_deriv_bases(self)
         return spaces
+
+    @property
+    def direct_bases(self):
+        """Return the list of the bases added to this space, in order"""
+        return self.spmgr.get_direct_bases(self)
 
     @staticmethod
     def _get_members(other):

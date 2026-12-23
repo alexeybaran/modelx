@@ -7,7 +7,9 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
+    # feature/**: an intermediate branch that collects the pull requests of one
+    # piece of work, and then goes into main as a single pull request
+    branches: [ main, 'feature/**' ]
 
 jobs:
   build:
@@ -16,8 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: [{py: "3.9", nx: "2.6"},
-                         {py: "3.10", nx: "2.7"},
+        # No Python 3.9: lifelib 0.17.3 and later need 3.10, and
+        # setup-python has no 3.9 for ubuntu-latest (Ubuntu 26.04).
+        python-version: [{py: "3.10", nx: "2.7"},
                          {py: "3.11", nx: "2.8"},
                          {py: "3.12", nx: "3.2"},
                          {py: "3.13", nx: "3.4"},

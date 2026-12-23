@@ -12,7 +12,6 @@
 # You should have received a copy of the GNU Lesser General Public
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
-import builtins
 import sys
 import textwrap
 from collections import namedtuple
@@ -27,6 +26,16 @@ from libcst.metadata import (
     Scope, GlobalScope, ClassScope, FunctionScope, ComprehensionScope,
     ParentNodeProvider)
 import libcst.matchers as m
+
+from ._structure import formula_builtin_names
+
+# The name of the instance in the methods that the exporter generates.
+# It is not ``self``, because a formula may use that name for anything: a
+# parameter, a local variable, a Reference or a Cells. No parameter of a
+# formula can be named ``_self``, as modelx refuses one that starts with an
+# underscore, and in a formula ``_self`` is already modelx's own name for
+# the Space, which is what the instance is.
+SELF_NAME = '_self'
 
 
 def list_symtable(source) -> list:
@@ -165,8 +174,7 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
         ]
         self.global_names = set()
 
-        self.builtins = set(n for n in builtins.__dict__.keys()
-                            if n[:2] != '__' or n[-2:] != '__')
+        self.builtins = formula_builtin_names()
 
         # state variables
         self.func_level = 0
@@ -184,7 +192,7 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
         name is also read as a global elsewhere in that scope, or whenever the
         comprehension sits in a default value, an annotation or a decorator, which
         are evaluated in the scope enclosing the def. Qualifying it then yields
-        ``for self.x in ...``, which is valid Python and silently rebinds the member
+        ``for _self.x in ...``, which is valid Python and silently rebinds the member
         on the Space object. libCST records the binding in the comprehension's own
         scope, where it is unambiguous. The first iterable is not part of it: libCST
         records it in the enclosing scope, as Python evaluates it there.
@@ -216,6 +224,10 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
         return self.name_to_symbol[0]       # global scope
 
     def should_replace(self, node: cst.Name):
+
+        # ``_self`` in a formula is the Space, which is the instance itself
+        if node.value == SELF_NAME:
+            return False
 
         # Name nodes in import statements are not in the keys of self.node_to_scope
         # For such names, their parents' scopes are looked for
@@ -294,7 +306,7 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
                 value=self.prefix + updated_node.name.value
             )
 
-        self_param = cst.Param(name=cst.Name(value='self'))
+        self_param = cst.Param(name=cst.Name(value=SELF_NAME))
         new_params = updated_node.params.with_changes(
             params=(self_param,) + tuple(updated_node.params.params)
         )
@@ -325,7 +337,7 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
             # Do nothing if node is an attribute of another name
             return updated_node
         elif self.should_replace(original_node):
-            return cst.Attribute(value=cst.Name('self'), attr=updated_node)
+            return cst.Attribute(value=cst.Name(SELF_NAME), attr=updated_node)
         else:
             return updated_node
 
@@ -366,3 +378,21 @@ def lambda_to_func(source, name):
     )
 
 
+
+
+def formula_sources(space, refs, skip=()):
+    """Build the source and symbol context for formula translation."""
+    from modelx.core.cells import Cells
+
+    # Keep declarations for References and for any already prepared Cells.
+    lines = [name + ' = None' for name in refs]
+    for name, cell in space.cells.items():
+        if name in skip:
+            lines.append(name + ' = None')
+        else:
+            source = cell.formula.source
+            lines.append(lambda_to_func(source, name) if is_lambda_expr(source) else source)
+    cells = frozenset(name for members in (space.cells, space.refs)
+                      for name, value in members.items() if isinstance(value, Cells))
+    cacheless = frozenset(name for name, cell in space.cells.items() if not cell.is_cached)
+    return '\n'.join(lines), cells, cacheless
