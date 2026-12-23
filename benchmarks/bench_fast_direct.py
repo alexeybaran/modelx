@@ -363,9 +363,9 @@ def run(product, args):
                 view, entries[engine] = setup(engine, loaded, root, not args.unslotted, stack,
                                               keys[0], locked)
             views[engine] = view
-            actual_locks = sorted(space_path(s).split('.', 1)[1] for s in view._mx_walk(skip_self=True)
+            actual_locks = sorted(space_path(s) for s in view._mx_walk(skip_self=True)
                                   if hasattr(s, "_mx_lock"))
-            assert actual_locks == locked, (engine, actual_locks, locked)
+            assert actual_locks == sorted(map(fast.normalize, locked)), (engine, actual_locks, locked)
             digest, first[engine] = cold_report(view, keys[0], args.two_reports)
             assert digest == first_hash, (product, engine, "first point")
             digest, _ = batch(view, keys, args.two_reports, 1)
