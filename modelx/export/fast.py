@@ -408,18 +408,6 @@ def _direct_method(name, spec):
     return method
 
 
-class _EntryMethods(dict):
-    """Bind Cells reached only through the public Space methods on demand."""
-
-    __slots__ = ('bind',)
-
-    def __init__(self, bind):
-        self.bind = bind
-
-    def __missing__(self, name):
-        return self.setdefault(name, self.bind(name))
-
-
 def _bind_direct(obj):
     if not isinstance(obj, _DirectSpace):
         return
@@ -471,7 +459,8 @@ def _bind_direct(obj):
             finally:
                 namespace['__builtins__'] = fallback
 
-        methods = _EntryMethods(bind_entry)
+        methods = _UnaryMemo()
+        methods.evaluate = bind_entry
         methods.update((name, namespace[name]) for name in cls._mx_formulas if name not in entries)
     if cls._mx_bound_calls:
         if methods is namespace:
