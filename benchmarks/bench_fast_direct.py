@@ -15,6 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import perf_counter
+from unittest.mock import patch
 
 import psutil
 
@@ -52,6 +53,23 @@ def reports(item, two):
     return (item.result_cf(), item.result_pols()) if two else (item.result_cf(),)
 
 
+class NativeControlTranslator(fast._MemoryTranslator):
+    @property
+    def class_defs(self):
+        source = super().class_defs
+        if not self.use_slots:
+            return source
+        lines = ["from modelx.export._fastcache import cached as _native"]
+        for space in self.parent.spaces.values():
+            cls = fast.SPACE_CLS_PREFIX + fast.normalize(space.name)
+            shared = space.fullname in self.locked_spaces
+            for name, cell in space.cells.items():
+                if cell.is_cached:
+                    attr = f"{cls}.{fast.normalize(name)}"
+                    lines.append(f"{attr} = _native({cls}, {attr}, {shared!r})")
+        return source + "\n" + "\n".join(lines)
+
+
 def setup(engine, source, root, slots, stack):
     if engine == "export":
         package = "_direct_bench_export"
@@ -73,10 +91,10 @@ def setup(engine, source, root, slots, stack):
         if engine == "direct":
             with source.execution("fast", use_slots=slots) as view:
                 return view
-        descriptor = None
         if engine == "fast_c":
-            from modelx.export._fastcache import cached as descriptor
-        return fast._build(source, slots, direct=False, cache_descriptor=descriptor)
+            with patch.object(fast, "_MemoryTranslator", NativeControlTranslator):
+                return fast._build(source, slots, direct=False)
+        return fast._build(source, slots, direct=False)
 
     fast._MemoryTranslator._transform.cache_clear()
     if engine == "direct":
@@ -132,6 +150,7 @@ def coverage(view, key, two):
             "native_cells": sum(uses_native(getattr(type(space), fast.normalize(name)))
                                 for name in type(space)._mx_cell_names),
             "reason": type(space)._mx_direct_reason,
+            "translated": type(space)._mx_translation_reasons,
         }
         for space in view._mx_walk(skip_self=True)
     }

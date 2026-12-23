@@ -736,7 +736,7 @@ class SpaceTranslator(ParentTranslator):
         trans = FormulaTransformer(source, cells, cacheless)
         return trans.func_attrs, trans.transformed.code
 
-    def _formula_defs(self, space):
+    def _formula_defs(self, space, skip=()):
 
         # Generate source.
         # To make sure to prefix refs with '_self.' that have builtin names,
@@ -747,6 +747,10 @@ class SpaceTranslator(ParentTranslator):
             lines.append(k + ' = None')
 
         for k, v in space.cells.items():
+            if k in skip:
+                # Keep the original module symbol binding for the remaining formulas.
+                lines.append(k + ' = None')
+                continue
             src = v.formula.source
             if is_lambda_expr(src):
                 src = lambda_to_func(src, k)

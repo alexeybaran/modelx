@@ -584,9 +584,10 @@ class Model(IOSpecOperation, EditableParent):
         the serialized snapshot. Treat inputs as read-only. This does
         not isolate tables inside arbitrary containers or global state.
 
-        Eligible Spaces run the original Python formula code with a cache
-        per cached Cells. Other Spaces use export's translated formulas
-        and Python cache wrappers.
+        Fast reuses the original Python code for formulas whose bindings and
+        signature can be preserved. Other formulas use export's translation
+        and Python cache wrappers. Space-wide binding conflicts can require
+        translating all formulas in the affected Space.
         Macros are available on the returned object and in its
         ``_mx_macros`` mapping, which also includes macros whose names are
         already model attributes. Its path is the source model's path or the

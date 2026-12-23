@@ -4,7 +4,7 @@ from contextlib import closing
 import gc
 import inspect
 import sys
-from threading import Barrier
+from threading import Barrier, Event
 import weakref
 
 import pandas as pd
@@ -112,15 +112,82 @@ def test_fresh_context_for_edits_and_repeated_calls():
                 pass
 
 
-def test_fast_fallback_uses_python_cache():
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_fast_translates_only_the_subscription(tmp_path, use_slots):
     with closing(mx.new_model()) as model:
         s = model.new_space("P", formula="lambda idx: None")
-        s.new_cells("amount", "lambda t: t")
-        s.new_cells("net_cf", "lambda t: idx + amount[t]")
-        with model.execution("fast") as m:
-            assert type(m.P)._mx_direct_reason == "Cells subscription"
-            assert type(m.P).net_cf.__module__ == "modelx.export.fast"
-            assert m.P[1].net_cf(2) == 3
+        s.new_cells("amount", "lambda t, u=1: [idx + t + u]")
+        s.new_cells("indexed", "lambda t: amount[t, 2]")
+        s.new_cells("via", "lambda t: indexed(t)")
+        s.alias = s.indexed
+        exported = import_export(model, tmp_path, "subscriptions", use_slots=use_slots).mx_model
+        with model.execution("fast", use_slots=use_slots) as m:
+            assert type(m.P)._mx_translation_reasons == {"indexed": "Cells subscription"}
+            item = m.P[1]
+            assert item.via(2) == exported.P[1].via(2) == [5]
+            assert item.via(2) is item.amount(u=2, t=2.0) is item.alias(2)
+            assert item.alias.__self__ is item
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_builtin_collisions_match_export_after_unrelated_edit(tmp_path, use_slots):
+    with closing(mx.new_model()) as model:
+        p = model.new_space("P", formula="lambda sum: None")
+        p.new_space("len")
+        p.new_cells("read", "lambda: (sum((1, 2)), len([1, 2]), _self.sum)")
+        p.abs = round
+        p.new_cells("ref_builtin", "lambda: abs(1.6)")
+        p.new_cells("max", "lambda seq: min(seq)")
+        p.new_cells("cell_builtin", "lambda: max((1, 2))")
+        for edited in (False, True):
+            if edited:
+                p.new_cells("indexed", "lambda: max[[1, 2]]")
+            package = import_export(model, tmp_path, "builtins_" + str(edited), use_slots=use_slots)
+            with model.execution("fast", use_slots=use_slots) as view:
+                expected, actual = package.mx_model.P[max], view.P[max]
+                assert actual.read() == expected.read() == (3, 2, max)
+                assert actual.ref_builtin() == expected.ref_builtin() == 2
+                assert actual.cell_builtin() == expected.cell_builtin() == 1
+                assert type(view.P)._mx_translation_reasons == (
+                    {"indexed": "Cells subscription"} if edited else {})
+
+
+def test_late_lookup_and_annotations_match_export(tmp_path):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.new_cells("literal", "def literal(name: str = 'a') -> str:\n    return name")
+        space.new_cells("uncached", "def uncached(n: int) -> int:\n    return n", is_cached=False)
+        space.new_cells("missing", "lambda: late + 1", is_cached=False)
+        exported = import_export(model, tmp_path, "annotated", use_slots=False).mx_model
+        with model.execution("fast", use_slots=False) as view:
+            assert type(view.S)._mx_direct_reason == "direct"
+            for item in (exported.S, view.S):
+                assert inspect.signature(item.literal) == inspect.signature(exported.S.literal)
+                assert inspect.signature(item.uncached) == inspect.signature(exported.S.uncached)
+                assert item.literal() == "a"
+                with pytest.raises(AttributeError, match="late"):
+                    item.missing()
+                item.late = 4
+                assert item.missing() == 5
+
+
+def test_shared_multiargument_hit_does_not_take_model_lock():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("Shared")
+        space.new_cells("amount", "lambda x, y: [x + y]")
+        with model.execution("fast") as view, ThreadPoolExecutor(1) as pool:
+            space = view.Shared
+            expected = space.amount(2, 3)
+            started = Event()
+
+            def read():
+                started.set()
+                return space.amount(y=3, x=2.0)
+
+            with space._mx_lock:
+                task = pool.submit(read)
+                assert started.wait(timeout=5)
+                assert task.result(timeout=5) is expected
 
 
 def test_fast_falls_back_when_formula_rebinds_self():
@@ -392,3 +459,10 @@ def test_shared_pandas_reference(use_slots):
                 return frame, frame.index, frame.columns
 
             _check_table_workers(read)
+            del held.ref
+            with pytest.raises(AttributeError, match="ref"):
+                held.read_ref()
+            held.ref = m.Data.rates
+            assert held.read_ref() is m.Data.rates
+            with pytest.raises(AttributeError):
+                del held.missing

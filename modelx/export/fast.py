@@ -52,9 +52,13 @@ class _MemoryTranslator(SpaceTranslator):
         self.direct = direct
 
     def _formula_defs(self, space):
-        if space.fullname in self.direct:
+        plan = self.direct.get(space.fullname)
+        if plan is None:
+            return super()._formula_defs(space)
+        specs = plan[0]
+        if len(specs) == len(space.cells):
             return {}, '', set()
-        return super()._formula_defs(space)
+        return super()._formula_defs(space, skip=specs)
 
     def _base_class(self, space):
         return 'DirectSpace' if space.fullname in self.direct else 'BaseSpace'
@@ -85,6 +89,7 @@ class _FormulaSpec(NamedTuple):
     params: tuple
     defaults: Optional[tuple]
     doc: Optional[str]
+    annotations: dict
     cached: bool
     stable_globals: bool
     facade_lookup: bool
@@ -129,70 +134,109 @@ def _direct_formulas(space, params):
                if cell.is_cached}
     bound_calls = set()
     specs, bindings = {}, set()
+    reasons = {}
     for name, cell in cells.items():
-        formula = cell.formula
-        f = formula.func
-        if not formula.source or f.__closure__ or f.__code__.co_freevars:
-            return None, 'missing source or closure'
-        signature = formula.signature
-        if any(p.kind != Parameter.POSITIONAL_OR_KEYWORD or p.annotation is not Parameter.empty
-               for p in signature.parameters.values()) or signature.return_annotation is not Parameter.empty:
-            return None, 'extended signature'
-        tree = ast.parse(formula.source)
-        node = tree.body[0]
-        if isinstance(node, ast.Expr):
-            node = node.value
-        if not isinstance(node, (ast.FunctionDef, ast.Lambda)) or getattr(node, 'decorator_list', ()):
-            return None, 'function definition'
-        if any(not isinstance(default, ast.Constant) for default in node.args.defaults):
-            return None, 'nonliteral default'
-        nodes = list(ast.walk(node))
-        calls = set()
-        subscriptions, values = set(), set()
-        for n in nodes:
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                calls.add(n.func)
-                target = n.func.id
-                if target in arities and (n.keywords or len(n.args) != arities[target]
-                                          or any(isinstance(a, ast.Starred) for a in n.args)):
-                    bound_calls.add(target)
-        for n in nodes:
-            if isinstance(n, (ast.Global, ast.ClassDef)):
-                return None, 'global assignment or class definition'
-            if isinstance(n, ast.Attribute):
-                if n.attr in _FRAME_ATTRS:
-                    return None, 'frame-dependent attribute'
-                if n.attr.startswith('__') and not n.attr.endswith('__'):
-                    return None, 'private attribute'
-            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in subscriptable_cells:
-                subscriptions.add(n.value.id)
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in cell_names and n not in calls:
-                values.add(n.id)
-
-        table = symtable.symtable(formula.source, f.__code__.co_filename, 'exec')
-        globals_ = set()
-        for scope in _symbol_tables(table):
-            for symbol in scope.get_symbols():
-                key = symbol.get_name()
-                if key == '_self' and symbol.is_local():
-                    return None, 'local binding of _self'
-                if symbol.is_global() and symbol.is_referenced():
-                    globals_.add(key)
-        # A global Cells subscription needs export's rewrite into a call.
-        if subscriptions & globals_:
-            return None, 'Cells subscription'
-        if globals_ & _FRAME_NAMES or globals_ - names - _BUILTIN_NAMES:
-            return None, 'unresolved or frame-dependent global'
-        if any(key.startswith('__') and not key.endswith('__') for key in globals_):
-            return None, 'private global'
-        facade_globals = globals_ & (names - cell_names)
+        spec, reason = _formula_spec(cell, cell_names, refs,
+                                     subscriptable_cells, arities)
+        if spec is None:
+            if reason in {'global assignment or class definition', 'frame-dependent attribute',
+                          'frame-dependent global'}:
+                return None, {name: reason}
+            reasons[name] = reason
+            continue
+        spec, facade_globals, calls = spec
+        specs[name] = spec
         bindings.update(facade_globals)
-        specs[name] = _FormulaSpec(
-            f.__code__, tuple(signature.parameters), f.__defaults__, f.__doc__, cell.is_cached,
-            not (facade_globals - {'_self'}), bool(values & globals_))
+        bound_calls.update(calls)
     if not specs:
-        return None, 'no formulas'
-    return (specs, frozenset(bindings), frozenset(bound_calls)), 'direct'
+        return None, reasons
+    # Translated Cells are available as ordinary bound methods in direct
+    # formulas. Only a direct Cell can bypass its public method.
+    bound_calls.intersection_update(specs)
+    return (specs, frozenset(bindings - specs.keys()), frozenset(bound_calls)), reasons
+
+
+def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
+    formula = cell.formula
+    f = formula.func
+    if not formula.source or f.__closure__ or f.__code__.co_freevars:
+        return None, 'missing source or closure'
+    signature = formula.signature
+    if any(p.kind != Parameter.POSITIONAL_OR_KEYWORD
+           or p.name == '_self' or p.name.startswith('__')
+           for p in signature.parameters.values()):
+        return None, 'extended signature'
+    node = ast.parse(formula.source).body[0]
+    if isinstance(node, ast.Expr):
+        node = node.value
+    if not isinstance(node, (ast.FunctionDef, ast.Lambda)) or getattr(node, 'decorator_list', ()):
+        return None, 'function definition'
+    if any(not isinstance(default, ast.Constant) for default in node.args.defaults):
+        return None, 'nonliteral default'
+    annotations = {}
+    annotated = [(a.arg, a.annotation) for a in node.args.args]
+    annotated.append(('return', getattr(node, 'returns', None)))
+    for key, annotation in annotated:
+        if annotation is None:
+            continue
+        if isinstance(annotation, ast.Constant):
+            annotations[key] = annotation.value
+        elif (isinstance(annotation, ast.Name) and annotation.id in _BUILTIN_NAMES
+              and annotation.id not in (refs | cell_names)):
+            annotations[key] = _BUILTINS[annotation.id]
+        else:
+            return None, 'extended signature'
+    if cell.is_cached:
+        # Export's public cache wrapper copies parameter annotations only.
+        annotations.pop('return', None)
+
+    nodes = tuple(ast.walk(node))
+    calls = {n.func: n for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    bound_calls = set()
+    subscriptions, values = set(), set()
+    for n in nodes:
+        if isinstance(n, (ast.Global, ast.ClassDef)):
+            return None, 'global assignment or class definition'
+        if isinstance(n, ast.Attribute):
+            if n.attr in _FRAME_ATTRS:
+                return None, 'frame-dependent attribute'
+            if n.attr.startswith('__') and not n.attr.endswith('__'):
+                return None, 'private attribute'
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in subscriptable_cells:
+            subscriptions.add(n.value.id)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in cell_names:
+            if n not in calls:
+                values.add(n.id)
+            elif n.id in arities:
+                call = calls[n]
+                if (call.keywords or len(call.args) != arities[n.id]
+                        or any(isinstance(a, ast.Starred) for a in call.args)):
+                    bound_calls.add(n.id)
+
+    table = symtable.symtable(formula.source, f.__code__.co_filename, 'exec')
+    globals_ = set()
+    for scope in _symbol_tables(table):
+        for symbol in scope.get_symbols():
+            key = symbol.get_name()
+            if key == '_self' and symbol.is_local():
+                return None, 'local binding of _self'
+            if symbol.is_global() and symbol.is_referenced():
+                globals_.add(key)
+    if subscriptions & globals_:
+        return None, 'Cells subscription'
+    if globals_ & _FRAME_NAMES:
+        return None, 'frame-dependent global'
+    if any(key.startswith('__') and not key.endswith('__') for key in globals_):
+        return None, 'private global'
+
+    # Export qualifies ordinary globals, including missing attributes. A
+    # builtin is qualified only if the exporter's module declares a Cell
+    # or Reference of that name. Parameters and child Spaces do not do so.
+    facade_globals = globals_ - (_BUILTIN_NAMES - refs) - cell_names
+    spec = _FormulaSpec(f.__code__, tuple(signature.parameters), f.__defaults__,
+                        f.__doc__, annotations, cell.is_cached,
+                        not (facade_globals - {'_self'}), bool(values & globals_))
+    return (spec, facade_globals | (globals_ & cell_names), bound_calls), 'direct'
 
 
 class _FormulaBuiltins(dict):
@@ -235,6 +279,10 @@ class _DirectSpace(_Space):
                 namespace[name] = (getattr(self, name) if name in cls._mx_bound_calls
                                    else self._mx_methods[name])
             elif name in cls._mx_bindings and name != '_self':
+                # Deleting an override can expose a translated Cell method.
+                if name not in cls._mx_thread_refs and hasattr(self, name):
+                    namespace[name] = getattr(self, name)
+                    return
                 namespace.pop(name, None)
                 # A deleted Reference must still raise AttributeError on a
                 # cache miss. Promote its evaluators to the dynamic lookup
@@ -299,7 +347,13 @@ def _local_result(method):
 def _table_ref(name, member, table):
     """Keep the original slot or dict entry for explicit overrides."""
     def read(obj):
-        value = member.__get__(obj) if member else vars(obj)[name]
+        if member:
+            value = member.__get__(obj)
+        else:
+            try:
+                value = vars(obj)[name]
+            except KeyError:
+                raise AttributeError(name) from None
         return table.value if value is table else value
 
     def assign(obj, value):
@@ -311,7 +365,16 @@ def _table_ref(name, member, table):
         else:
             vars(obj)[name] = value
 
-    return property(read, assign)
+    def delete(obj):
+        if member:
+            member.__delete__(obj)
+        else:
+            try:
+                del vars(obj)[name]
+            except KeyError:
+                raise AttributeError(name) from None
+
+    return property(read, assign, delete)
 
 
 def _isolate_refs(obj, tables):
@@ -336,7 +399,7 @@ class _UnaryMemo(dict):
         return result
 
 
-class _SharedUnaryMemo(_UnaryMemo):
+class _LockedMemo(_UnaryMemo):
     __slots__ = ('lock',)
 
     def __missing__(self, key):
@@ -381,18 +444,19 @@ def _direct_cache(formula, spec, lock, isolate):
         if lock is None:
             store = _UnaryMemo()
         else:
-            store = _SharedUnaryMemo()
+            store = _LockedMemo()
             store.lock = lock
         store.evaluate = evaluate
         memo = store.__getitem__
-    else:
+    elif lock is None:
         memo = _memoize(evaluate)
-        if lock is not None:
-            unlocked = memo
+    else:
+        store = _LockedMemo()
+        store.lock = lock
+        store.evaluate = lambda args: evaluate(*args)
 
-            def memo(*args):
-                with lock:
-                    return unlocked(*args)
+        def memo(*args):
+            return store[args]
 
     return _local_result(memo) if isolate else memo, store
 
@@ -402,6 +466,8 @@ def _direct_method(name, spec):
     method = FunctionType(_method_code(spec.params), _ADAPTER_GLOBALS, name, spec.defaults, closure)
     method.__qualname__ = name
     method.__doc__ = spec.doc
+    if spec.annotations:
+        method.__annotations__ = spec.annotations.copy()
     return method
 
 
@@ -461,50 +527,54 @@ def _direct_plan(parent, params, direct, reasons):
         _direct_plan(space, scope_params, direct, reasons)
 
 
-def _classes(parent, data, use_slots, locked, direct, reasons, native):
+def _classes(parent, data, use_slots, locked, direct, reasons):
     """Link child namespaces exactly where the package would import them."""
     ns = {'__name__': __name__, '_mx_sys': _runtime}
     for name, space in parent.spaces.items():
         if space.spaces:
             ns[SPACE_PKG_PREFIX + normalize(name)] = SimpleNamespace(**{
-                SPACE_MODULE: _classes(space, data, use_slots, locked, direct, reasons, native)})
+                SPACE_MODULE: _classes(space, data, use_slots, locked, direct, reasons)})
 
     source = _MemoryTranslator(parent, data, use_slots, locked, direct).class_defs
     exec(compile(source, '<modelx %s>' % parent.fullname, 'exec'), ns)
     for name, space in parent.spaces.items():
         cls = ns[SPACE_CLS_PREFIX + normalize(name)]
         cls._mx_cell_names = ns['_v_cells_names_' + normalize(name)]
-        cls._mx_direct_reason = reasons.get(space.fullname, 'translated control')
+        reason = reasons.get(space.fullname, 'translated control')
+        cls._mx_translation_reasons = reason if isinstance(reason, dict) else {}
+        cls._mx_direct_reason = reason if isinstance(reason, str) else next(iter(reason.values()), 'no formulas')
+        specs = {}
         if space.fullname in direct:
+            cls._mx_direct_reason = 'mixed' if reason else 'direct'
             cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls = direct[space.fullname]
-            for key, spec in cls._mx_formulas.items():
+            specs = cls._mx_formulas
+            for key, spec in specs.items():
                 setattr(cls, key, _direct_method(key, spec))
-            continue
+            if not reason:
+                continue
         shared = space.fullname in locked
         isolate = shared and _free_threaded()
+        if not isolate:
+            continue
         for key, cell in space.cells.items():
-            if not cell.is_cached:
+            if key in specs or not cell.is_cached:
                 continue
             attr = normalize(key)
             method = getattr(cls, attr)
-            if native is not None and use_slots:
-                method = native(cls, method, shared)
-            if isolate:
-                formula = '_f_' + attr
-                setattr(cls, formula, _snapshot(getattr(cls, formula)))
-                method = _local_result(method)
-            setattr(cls, attr, method)
+            formula = '_f_' + attr
+            setattr(cls, formula, _snapshot(getattr(cls, formula)))
+            setattr(cls, attr, _local_result(method))
     return SimpleNamespace(**ns)
 
 
-def _build(model, use_slots, *, direct=True, cache_descriptor=None):
+def _build(model, use_slots, *, direct=True):
     data = DataManager(model)
     plan, reasons = {}, {}
     if direct:
         _direct_plan(model, set(), plan, reasons)
     ns = {'__name__': __name__, '_mx_sys': _runtime, 'threading': threading,
           SPACE_MODULE: _classes(model, data, use_slots, _shared_spaces(model),
-                                 plan, reasons, cache_descriptor)}
+                                 plan, reasons)}
     source = ModelTranslator(model, data, use_lock=True).class_defs
     exec(compile(source, '<modelx %s>' % model.name, 'exec'), ns)
     result = ns[SPACE_CLS_PREFIX + normalize(model.name)]()
