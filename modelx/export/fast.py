@@ -3,80 +3,136 @@ import ast
 import builtins
 from contextlib import contextmanager
 from functools import lru_cache, wraps
-from inspect import Parameter
+from inspect import Parameter, signature
 from pathlib import Path
-from types import CodeType, FunctionType, SimpleNamespace
+from types import CodeType, FunctionType, MemberDescriptorType, MethodType
 from typing import NamedTuple, Optional
 import pickle
 import sys
+from importlib import import_module
+from weakref import WeakValueDictionary
+from textwrap import indent
 import symtable
 import threading
 
 from . import _mx_sys
-from .exporter import (
-    BaseSpace, Cells, resolve_locked_spaces,
-    DataManager, MacroTranslator, ModelTranslator, SpaceTranslator,
-    MODEL_VAR, SPACE_CLS_PREFIX, SPACE_MODULE, SPACE_PKG_PREFIX, normalize,
-)
+from ._structure import (Cells, BaseSpace, describe_reference, formula_builtin_names,
+                         normalize, public_names, relative_copy, resolve_locked_spaces)
+
 
 class _Model(_mx_sys.BaseModel):
-    def _mx_load_io(self):
-        # Inputs are assigned below after all generated objects exist.
-        pass
+
+    def __init__(self, name, path, children):
+        self._parent = None
+        self._model = self
+        self._name = name
+        self.path = path
+        self._mx_lock = threading.RLock()
+        self._mx_spaces = {}
+        for child in children:
+            space = child(self)
+            self._mx_spaces[space._name] = space
+            setattr(self, space._name, space)
 
 
 class _Space(_mx_sys.BaseSpace):
-    __slots__ = ()
+    __slots__ = ('_space', '_parent', '_model', '_mx_spaces', '_mx_cells',
+                 '_mx_roots', '_mx_itemspaces', '_mx_lock', '_mx_namespace', '_mx_methods')
+
+    def __init__(self, parent):
+        self._mx_namespace = None
+        self._mx_methods = None
+        self._space = self
+        self._parent = parent
+        self._model = parent._model
+        self._mx_cells = None
+        self._mx_roots = []
+        self._mx_itemspaces = {}
+        cls = type(self)
+        if cls._mx_shared:
+            self._mx_lock = self._model._mx_lock
+        self._mx_spaces = {}
+        for child in cls._mx_children:
+            space = child(self)
+            self._mx_spaces[space._name] = space
+            setattr(self, space._name, space)
 
     @property
     def _cells(self):
-        # The standalone implementation finds these names in sys.modules.
-        if not self._mx_is_cells_set:
-            for name in self._mx_cell_names:
-                self._mx_cells[name] = getattr(self, name)
-            self._mx_is_cells_set = True
-        return self._mx_cells
+        result = self._mx_cells
+        if result is None:
+            result = {name: getattr(self, normalize(name)) for name in self._mx_cell_names}
+            self._mx_cells = result
+        return result
+
+    def _mx_initialize_methods(self):
+        lock = getattr(self, '_mx_lock', None)
+        if lock is None:
+            _bind_direct(self)
+        else:
+            with lock:
+                if self._mx_methods is None:
+                    _bind_direct(self)
+        return self._mx_methods
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in type(self)._mx_mirrored and self._mx_namespace is not None:
+            self._mx_namespace[name] = value
+
+    def __delattr__(self, name):
+        super().__delattr__(name)
+        if name in type(self)._mx_mirrored and self._mx_namespace is not None:
+            self._mx_namespace.pop(name, None)
 
 
-_runtime = SimpleNamespace(BaseModel=_Model, BaseSpace=_Space,
-                           import_module=_mx_sys.import_module)
+class _ItemSpace(_Space):
+    __slots__ = ()
 
+    def __getitem__(self, key):
+        if self._mx_unpack == 'always' or (self._mx_unpack == 'tuple' and type(key) is tuple):
+            return self(*key)
+        return self(key)
 
-class _MemoryTranslator(SpaceTranslator):
-    # Cache only source and signature metadata. Retaining the transformer
-    # itself would retain the entire CST, its scopes and their metadata.
-    _transform = staticmethod(lru_cache(maxsize=32)(SpaceTranslator._transform))
+    def __delitem__(self, key):
+        del self._mx_itemspaces[key]
 
-    def __init__(self, parent, data, use_slots, locked, direct):
-        super().__init__(parent, data, use_slots, locked)
-        self.direct = direct
+    def _mx_get_item(self, args):
+        key = args[0] if len(args) == 1 else args
+        item = self._mx_itemspaces.get(key)
+        if item is not None:
+            return item
+        lock = getattr(self, '_mx_lock', None)
+        if lock is None:
+            return self._mx_new_item(key, args)
+        with lock:
+            item = self._mx_itemspaces.get(key)
+            return item if item is not None else self._mx_new_item(key, args)
 
-    def _formula_defs(self, space):
-        plan = self.direct.get(space.fullname)
-        if plan is None:
-            return super()._formula_defs(space)
-        specs = plan[0]
-        if len(specs) == len(space.cells):
-            return {}, '', set()
-        return super()._formula_defs(space, skip=specs)
-
-    def _base_class(self, space):
-        return 'DirectSpace' if space.fullname in self.direct else 'BaseSpace'
-
-    def _bind_item(self, space):
-        fullname = space.fullname
-        if fullname in self.direct or (space.spaces and any(
-                name.startswith(fullname + '.') for name in self.direct)):
-            # Parameters and relative References have been copied here. Bind
-            # before another worker can find the new subtree in the registry.
-            return '\n            _mx_sys.bind_direct(_mx_s)'
-        return ''
+    def _mx_new_item(self, key, args):
+        root = type(self)(self)
+        ancestors = self._mx_roots
+        for item, base in zip(root._mx_walk(), self._mx_walk()):
+            for name, kind, value, copy in type(base)._mx_refs:
+                existing = getattr(base, name)
+                owner = existing.__self__ if copy == 'cell' else existing
+                if copy and owner._mx_is_in(self):
+                    existing = _mx_sys.BaseSpace._mx_get_object(item, value)
+                setattr(item, name, existing)
+            for ancestor in ancestors:
+                for name in ancestor._mx_params:
+                    setattr(item, name, getattr(ancestor, name))
+            for name, value in zip(self._mx_params, args):
+                setattr(item, name, value)
+            item._mx_roots.extend(ancestors)
+            item._mx_roots.append(root)
+        self._mx_itemspaces[key] = root
+        return root
 
 
 _SPECIAL_NAMES = frozenset({'_self', '_space', '_model', '_parent', '_name', '_cells'})
 _BUILTINS = vars(builtins)
-_BUILTIN_NAMES = frozenset(name for name in _BUILTINS
-                           if not (name.startswith('__') and name.endswith('__')))
+_BUILTIN_NAMES = frozenset(formula_builtin_names())
 _FRAME_NAMES = {'dir', 'eval', 'exec', 'globals', 'locals', 'super', 'vars',
                 '__builtins__', '__class__', '__name__', '__file__'}
 _FRAME_ATTRS = {'_getframe', 'currentframe', '__globals__', 'f_globals', 'f_locals'}
@@ -93,6 +149,7 @@ class _FormulaSpec(NamedTuple):
     cached: bool
     stable_globals: bool
     facade_lookup: bool
+    bare_builtins: frozenset
 
 
 @lru_cache(maxsize=512)
@@ -101,12 +158,18 @@ def _method_code(params):
     key = '_mx_cell'
     while key in params:
         key += '_'
+    methods = key + '_methods'
+    while methods in params:
+        methods += '_'
     args = ', '.join(params)
     signature = ', '.join(('_self', *params))
     ns = {}
     exec(f'def make({key}):\n'
          f'    def method({signature}):\n'
-         f'        return _self._mx_methods[{key}]({args})\n'
+         f'        {methods} = _self._mx_methods\n'
+         f'        if {methods} is None:\n'
+         f'            {methods} = _self._mx_initialize_methods()\n'
+         f'        return {methods}[{key}]({args})\n'
          f'    return method\n', ns)
     return ns['make'](None).__code__
 
@@ -156,64 +219,54 @@ def _direct_formulas(space, params):
     return (specs, frozenset(bindings - specs.keys()), frozenset(bound_calls)), reasons
 
 
-def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
-    formula = cell.formula
-    f = formula.func
-    if not formula.source or f.__closure__ or f.__code__.co_freevars:
-        return None, 'missing source or closure'
-    signature = formula.signature
-    if any(p.kind != Parameter.POSITIONAL_OR_KEYWORD
-           or p.name == '_self' or p.name.startswith('__')
-           for p in signature.parameters.values()):
-        return None, 'extended signature'
-    node = ast.parse(formula.source).body[0]
+@lru_cache(maxsize=4096)
+def _lexical_facts(source):
+    """Cache source facts only. Binding and signature policy are per Space."""
+    node = ast.parse(source).body[0]
     if isinstance(node, ast.Expr):
         node = node.value
     if not isinstance(node, (ast.FunctionDef, ast.Lambda)) or getattr(node, 'decorator_list', ()):
         return None, 'function definition'
     if any(not isinstance(default, ast.Constant) for default in node.args.defaults):
         return None, 'nonliteral default'
-    annotations = {}
+
     annotated = [(a.arg, a.annotation) for a in node.args.args]
     annotated.append(('return', getattr(node, 'returns', None)))
-    for key, annotation in annotated:
-        if annotation is None:
-            continue
-        if isinstance(annotation, ast.Constant):
-            annotations[key] = annotation.value
-        elif (isinstance(annotation, ast.Name) and annotation.id in _BUILTIN_NAMES
-              and annotation.id not in (refs | cell_names)):
-            annotations[key] = _BUILTINS[annotation.id]
-        else:
+    annotations = []
+    for key, value in annotated:
+        if isinstance(value, ast.Constant):
+            annotations.append((key, False, value.value))
+        elif isinstance(value, ast.Name):
+            annotations.append((key, True, value.id))
+        elif value is not None:
             return None, 'extended signature'
-    if cell.is_cached:
-        # Export's public cache wrapper copies parameter annotations only.
-        annotations.pop('return', None)
 
     nodes = tuple(ast.walk(node))
     calls = {n.func: n for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    bound_calls = set()
-    subscriptions, values = set(), set()
+    call_shapes, subscriptions, values = set(), set(), set()
     for n in nodes:
         if isinstance(n, (ast.Global, ast.ClassDef)):
             return None, 'global assignment or class definition'
-        if isinstance(n, ast.Attribute):
-            if n.attr in _FRAME_ATTRS:
-                return None, 'frame-dependent attribute'
-            if n.attr.startswith('__') and not n.attr.endswith('__'):
-                return None, 'private attribute'
-        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in subscriptable_cells:
+        if isinstance(n, ast.Attribute) and n.attr in _FRAME_ATTRS:
+            return None, 'frame-dependent attribute'
+        identifier = (n.attr if isinstance(n, ast.Attribute) else n.arg if isinstance(n, ast.arg)
+                      else n.id if isinstance(n, ast.Name) else None)
+        if identifier and identifier.startswith('__') and not identifier.endswith('__'):
+            return None, 'private name'
+        if identifier == '__debug__':
+            return None, 'compiler constant'
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name):
             subscriptions.add(n.value.id)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in cell_names:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
             if n not in calls:
                 values.add(n.id)
-            elif n.id in arities:
+            else:
                 call = calls[n]
-                if (call.keywords or len(call.args) != arities[n.id]
-                        or any(isinstance(a, ast.Starred) for a in call.args)):
-                    bound_calls.add(n.id)
+                count = None if call.keywords or any(isinstance(a, ast.Starred)
+                                                     for a in call.args) else len(call.args)
+                call_shapes.add((n.id, count))
 
-    table = symtable.symtable(formula.source, f.__code__.co_filename, 'exec')
+    table = symtable.symtable(source, '<modelx formula>', 'exec')
     globals_ = set()
     for scope in _symbol_tables(table):
         for symbol in scope.get_symbols():
@@ -222,20 +275,40 @@ def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
                 return None, 'local binding of _self'
             if symbol.is_global() and symbol.is_referenced():
                 globals_.add(key)
-    if subscriptions & globals_:
-        return None, 'Cells subscription'
     if globals_ & _FRAME_NAMES:
         return None, 'frame-dependent global'
-    if any(key.startswith('__') and not key.endswith('__') for key in globals_):
-        return None, 'private global'
+    return (globals_, call_shapes, subscriptions, values, annotations), 'direct'
 
-    # Export qualifies ordinary globals, including missing attributes. A
-    # builtin is qualified only if the exporter's module declares a Cell
-    # or Reference of that name. Parameters and child Spaces do not do so.
+
+def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
+    formula = cell.formula
+    f = formula.func
+    if not formula.source or f.__closure__ or f.__code__.co_freevars:
+        return None, 'missing source or closure'
+    if any(p.kind != Parameter.POSITIONAL_OR_KEYWORD or p.name == '_self'
+           for p in formula.signature.parameters.values()):
+        return None, 'extended signature'
+    facts, reason = _lexical_facts(formula.source)
+    if facts is None:
+        return None, reason
+    globals_, calls, subscriptions, values, annotated = facts
+    if subscriptions & globals_ & subscriptable_cells:
+        return None, 'Cells subscription'
+    annotations = {}
+    for key, is_name, value in annotated:
+        if is_name and (value not in _BUILTIN_NAMES or value in refs or value in cell_names):
+            return None, 'extended signature'
+        if key != 'return' or not cell.is_cached:
+            annotations[key] = _BUILTINS[value] if is_name else value
+
+    # Export qualifies builtins only when the Space declares a Cell or Reference
+    # of that name. Parameters and child Spaces alone do not shadow builtins.
     facade_globals = globals_ - (_BUILTIN_NAMES - refs) - cell_names
-    spec = _FormulaSpec(f.__code__, tuple(signature.parameters), f.__defaults__,
-                        f.__doc__, annotations, cell.is_cached,
-                        not (facade_globals - {'_self'}), bool(values & globals_))
+    bound_calls = {name for name, count in calls if name in arities and count != arities[name]}
+    spec = _FormulaSpec(f.__code__, tuple(formula.signature.parameters), f.__defaults__,
+                        f.__doc__ if not cell.is_cached else None, annotations, cell.is_cached,
+                        not (facade_globals - {'_self'}), bool(values & globals_ & cell_names),
+                        frozenset(globals_ & _BUILTIN_NAMES - refs - cell_names))
     return (spec, facade_globals | (globals_ & cell_names), bound_calls), 'direct'
 
 
@@ -249,49 +322,9 @@ class _FormulaBuiltins(dict):
     def __missing__(self, name):
         space = self.space
         cls = type(space)
-        if name in cls._mx_bindings or name in cls._mx_formulas:
+        if name in cls._mx_bindings or name in cls._mx_cell_names:
             return getattr(space, name)
         return _BUILTINS[name]
-
-
-class _DirectSpace(_Space):
-    __slots__ = ('_mx_namespace', '_mx_methods', '_mx_exact_builtins')
-    _mx_thread_refs = frozenset()
-
-    def __setattr__(self, name, value):
-        super().__setattr__(name, value)
-        namespace = getattr(self, '_mx_namespace', None)
-        if namespace is not None:
-            cls = type(self)
-            if name in cls._mx_formulas:
-                if self._mx_methods is namespace:
-                    self._mx_methods = {key: namespace[key] for key in cls._mx_formulas}
-                namespace[name] = value
-            elif name in cls._mx_bindings and name not in cls._mx_thread_refs and name != '_self':
-                namespace[name] = value
-
-    def __delattr__(self, name):
-        super().__delattr__(name)
-        namespace = getattr(self, '_mx_namespace', None)
-        if namespace is not None:
-            cls = type(self)
-            if name in cls._mx_formulas:
-                namespace[name] = (getattr(self, name) if name in cls._mx_bound_calls
-                                   else self._mx_methods[name])
-            elif name in cls._mx_bindings and name != '_self':
-                # Deleting an override can expose a translated Cell method.
-                if name not in cls._mx_thread_refs and hasattr(self, name):
-                    namespace[name] = getattr(self, name)
-                    return
-                namespace.pop(name, None)
-                # A deleted Reference must still raise AttributeError on a
-                # cache miss. Promote its evaluators to the dynamic lookup
-                # path while keeping existing results and held methods.
-                for memo in self._mx_exact_builtins:
-                    formula = memo.evaluate
-                    memo.evaluate = FunctionType(
-                        formula.__code__, namespace, formula.__name__, formula.__defaults__)
-                self._mx_exact_builtins.clear()
 
 
 def _shared_spaces(model):
@@ -309,11 +342,34 @@ def _shared_spaces(model):
     return resolve_locked_spaces(model, shared)
 
 
+_thread_tables = threading.local()
+
+
+def _table_index():
+    try:
+        return _thread_tables.index
+    except AttributeError:
+        _thread_tables.index = WeakValueDictionary()
+        return _thread_tables.index
+
+
 class _ThreadTable(threading.local):
-    """One immutable snapshot, materialized once in each reading thread."""
+    """Hold a serialized table and one materialization per reading thread."""
 
     def __init__(self, payload):
         self.value = pickle.loads(payload)
+        _table_index()[id(self.value)] = self
+
+
+def _thread_table(value):
+    table = _table_index().get(id(value))
+    if table is not None and table.value is value:
+        return table
+    table = _ThreadTable(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
+    del _table_index()[id(table.value)]
+    table.value = value
+    _table_index()[id(value)] = table
+    return table
 
 
 def _free_threaded():
@@ -331,7 +387,7 @@ def _snapshot(formula):
         result = formula(*args, **kwargs)
         if _is_table(result):
             # Seal the table under the export lock, before any worker sees it.
-            return _ThreadTable(pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL))
+            return _thread_table(result)
         return result
     return evaluate
 
@@ -379,14 +435,18 @@ def _table_ref(name, member, table):
 
 def _isolate_refs(obj, tables):
     cls = type(obj)
-    for name in vars(cls).get('__slots__') or vars(obj):
+    for name in (public_names(vars(obj)) if not isinstance(obj, _Space) else
+                 (r[0] for r in cls._mx_refs)):
         value = getattr(obj, name, None)
         table = tables.get(id(value))
         if table is not None:
-            setattr(cls, name, _table_ref(name, vars(cls).get(name), table))
+            member = vars(cls).get(name)
+            if not isinstance(member, MemberDescriptorType):
+                member = None
+            setattr(cls, name, _table_ref(name, member, table))
             setattr(obj, name, value)
-            if isinstance(obj, _DirectSpace):
-                cls._mx_thread_refs |= {name}
+            if isinstance(obj, _Space):
+                cls._mx_mirrored -= {name}
 
 
 class _UnaryMemo(dict):
@@ -435,8 +495,6 @@ class _ZeroMemo:
 def _direct_cache(formula, spec, lock, isolate):
     evaluate = _snapshot(formula) if isolate else formula
     count = len(spec.params)
-    store = None
-
     if not count:
         store = _ZeroMemo(evaluate, lock)
         memo = store.read
@@ -458,148 +516,198 @@ def _direct_cache(formula, spec, lock, isolate):
         def memo(*args):
             return store[args]
 
-    return _local_result(memo) if isolate else memo, store
+    return _local_result(memo) if isolate else memo
 
 
-def _direct_method(name, spec):
+def _public_method(clsname, name, params, defaults, doc, annotations):
     closure = (lambda: name).__closure__
-    method = FunctionType(_method_code(spec.params), _ADAPTER_GLOBALS, name, spec.defaults, closure)
-    method.__qualname__ = name
-    method.__doc__ = spec.doc
-    if spec.annotations:
-        method.__annotations__ = spec.annotations.copy()
+    method = FunctionType(_method_code(params), _ADAPTER_GLOBALS, name, defaults, closure)
+    method.__qualname__ = clsname + '.' + name
+    method.__doc__ = doc
+    if annotations:
+        method.__annotations__ = annotations.copy()
     return method
 
 
+@lru_cache(maxsize=128)
+def _item_code(params):
+    args = ', '.join(params) + (',' if len(params) == 1 else '')
+    signature = ', '.join(('_self', *params))
+    ns = {}
+    exec(f'def item({signature}):\n    return _self._mx_get_item(({args}))\n', ns)
+    return ns['item'].__code__
+
+
 def _bind_direct(obj):
-    if not isinstance(obj, _DirectSpace):
-        return
     cls = type(obj)
-    # An exact globals dict lets CPython specialize the common names. The
-    # builtins fallback handles thread-local and missing facade attributes.
     fallback = _FormulaBuiltins(obj)
-    namespace = {'__name__': __name__, '__builtins__': fallback}
-    facade = None
-    for name in cls._mx_bindings - cls._mx_thread_refs - {'_cells'}:
-        if name == '_self':
-            namespace[name] = obj
-        elif hasattr(obj, name):
+    # Keep ordinary builtin calls on the same dictionary lookup path as
+    # other stable globals. Shadowable builtins still resolve on the Space.
+    namespace = dict(cls._mx_builtins, __name__=__name__, __builtins__=fallback, _self=obj)
+    facade = namespace.copy() if cls._mx_facade else None
+    for name in cls._mx_mirrored:
+        if hasattr(obj, name):
             namespace[name] = getattr(obj, name)
     lock = getattr(obj, '_mx_lock', None)
     isolate = lock is not None and _free_threaded()
-    exact_builtins = not isolate and cls._mx_bindings.issubset(namespace)
-    evaluators = []
+    methods = {}
     for name, spec in cls._mx_formulas.items():
-        switchable = (exact_builtins and not spec.facade_lookup and spec.cached
-                      and len(spec.params) <= 1)
-        exact = spec.stable_globals or switchable
-        namespace['__builtins__'] = _BUILTINS if exact else fallback
-        if spec.facade_lookup and facade is None:
-            # First-class Cells values must see fresh bound methods.
-            facade = {'__name__': __name__, '__builtins__': fallback, '_self': obj}
+        namespace['__builtins__'] = _BUILTINS if cls._mx_slotted and spec.stable_globals else fallback
         formula = FunctionType(spec.code, facade if spec.facade_lookup else namespace, name, spec.defaults)
-        if spec.cached:
-            formula, store = _direct_cache(formula, spec, lock, isolate)
-            if switchable and not spec.stable_globals:
-                evaluators.append(store)
-        namespace[name] = formula
+        methods[name] = _direct_cache(formula, spec, lock, isolate) if spec.cached else formula
+    for name, (formula, spec) in cls._mx_adapted.items():
+        formula = MethodType(formula, obj)
+        methods[name] = _direct_cache(formula, spec, lock, isolate) if spec.cached else formula
     namespace['__builtins__'] = fallback
-    methods = namespace
-    if cls._mx_bound_calls:
-        methods = {name: namespace[name] for name in cls._mx_formulas}
+    # Unslotted dictionaries are mutable without calling __setattr__. Resolve
+    # their names on the Space itself, including Cells shadowed by an override.
+    if cls._mx_slotted:
+        namespace.update((name, methods[name]) for name in cls._mx_formulas
+                         if name not in cls._mx_bound_calls)
         namespace.update((name, getattr(obj, name)) for name in cls._mx_bound_calls)
     obj._mx_namespace = namespace
     obj._mx_methods = methods
-    obj._mx_exact_builtins = evaluators
 
 
-_runtime.DirectSpace = _DirectSpace
-_runtime.bind_direct = _bind_direct
+@lru_cache(maxsize=32)
+def _translated_source(source, cells, cacheless):
+    from .transformer import FormulaTransformer
+
+    return FormulaTransformer(source, cells, cacheless).transformed.code
 
 
-def _direct_plan(parent, params, direct, reasons):
-    for space in parent.spaces.values():
-        scope_params = params | set(space.parameters or ())
-        spec, reason = _direct_formulas(space, scope_params)
-        if spec:
-            direct[space.fullname] = spec
-        reasons[space.fullname] = reason
-        _direct_plan(space, scope_params, direct, reasons)
+def _adapted_formulas(space, refs, direct, clsname, base, attrs):
+    from .transformer import formula_sources
 
-
-def _classes(parent, data, use_slots, locked, direct, reasons):
-    """Link child namespaces exactly where the package would import them."""
-    ns = {'__name__': __name__, '_mx_sys': _runtime}
-    for name, space in parent.spaces.items():
-        if space.spaces:
-            ns[SPACE_PKG_PREFIX + normalize(name)] = SimpleNamespace(**{
-                SPACE_MODULE: _classes(space, data, use_slots, locked, direct, reasons)})
-
-    source = _MemoryTranslator(parent, data, use_slots, locked, direct).class_defs
-    exec(compile(source, '<modelx %s>' % parent.fullname, 'exec'), ns)
-    for name, space in parent.spaces.items():
-        cls = ns[SPACE_CLS_PREFIX + normalize(name)]
-        cls._mx_cell_names = ns['_v_cells_names_' + normalize(name)]
-        reason = reasons.get(space.fullname, 'translated control')
-        cls._mx_translation_reasons = reason if isinstance(reason, dict) else {}
-        cls._mx_direct_reason = reason if isinstance(reason, str) else next(iter(reason.values()), 'no formulas')
-        specs = {}
-        if space.fullname in direct:
-            cls._mx_direct_reason = 'mixed' if reason else 'direct'
-            cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls = direct[space.fullname]
-            specs = cls._mx_formulas
-            for key, spec in specs.items():
-                setattr(cls, key, _direct_method(key, spec))
-            if not reason:
-                continue
-        shared = space.fullname in locked
-        isolate = shared and _free_threaded()
-        if not isolate:
+    source = _translated_source(*formula_sources(space, refs, direct))
+    ns = {'__name__': __name__, '_base': base, '_layout': attrs}
+    header = f'class {clsname}(_base):\n    locals().update(_layout)\n'
+    # Class scope is necessary for Python's private-name and __class__ rules.
+    exec(compile(header + indent(source, '    '),
+                 f'<modelx {space.fullname}>', 'exec'), ns)
+    cls = ns[clsname]
+    result = {}
+    for name, cell in space.cells.items():
+        if name in direct:
             continue
-        for key, cell in space.cells.items():
-            if key in specs or not cell.is_cached:
-                continue
-            attr = normalize(key)
-            method = getattr(cls, attr)
-            formula = '_f_' + attr
-            setattr(cls, formula, _snapshot(getattr(cls, formula)))
-            setattr(cls, attr, _local_result(method))
-    return SimpleNamespace(**ns)
+        cached = cell.is_cached
+        name = normalize(name)
+        formula = getattr(cls, '_f_' + name if cached else name)
+        params = tuple(signature(formula).parameters)[1:]
+        annotations = {k: v for k, v in formula.__annotations__.items() if k in params or not cached}
+        spec = _FormulaSpec(formula.__code__, params, formula.__defaults__,
+                            formula.__doc__ if not cached else None, annotations, cached, False, False,
+                            frozenset())
+        result[name] = formula, spec
+    return cls, result
 
 
-def _build(model, use_slots, *, direct=True):
-    data = DataManager(model)
-    plan, reasons = {}, {}
-    if direct:
-        _direct_plan(model, set(), plan, reasons)
-    ns = {'__name__': __name__, '_mx_sys': _runtime, 'threading': threading,
-          SPACE_MODULE: _classes(model, data, use_slots, _shared_spaces(model),
-                                 plan, reasons)}
-    source = ModelTranslator(model, data, use_lock=True).class_defs
-    exec(compile(source, '<modelx %s>' % model.name, 'exec'), ns)
-    result = ns[SPACE_CLS_PREFIX + normalize(model.name)]()
-    result.path = model.path if model.path is not None else Path.cwd()
-    # DataFrame.__deepcopy__ can leave mutable objects in object columns
-    # shared with the source. A single pickle preserves reference aliases.
-    io = {k: s.value for k, s in data.iospecs.items()}
-    inputs, values = pickle.loads(pickle.dumps((io, data.pickle_data),
-                                               protocol=pickle.HIGHEST_PROTOCOL))
+def _reference_plan(obj, inputs):
+    result = []
+    for name in public_names(obj.refs):
+        value = obj.refs[name]
+        kind, target = describe_reference(obj, value)
+        copy = None
+        if kind == 'path':
+            target = tuple(map(normalize, target))
+            if relative_copy(obj, name, value):
+                copy = 'cell' if isinstance(value, Cells) else 'space'
+        elif kind == 'input':
+            inputs[id(value)] = value
+            target = id(value)
+        result.append((normalize(name), kind, target, copy))
+    return tuple(result)
+
+
+def _space_type(space, parent_params, use_slots, locked, inputs):
+    params = tuple(map(normalize, space.parameters or ()))
+    scope = parent_params | set(params)
+    children = tuple(_space_type(space.spaces[name], scope, use_slots, locked, inputs)
+                     for name in public_names(space.spaces))
+    refs = _reference_plan(space, inputs)
+    plan, reason = _direct_formulas(space, scope)
+    specs, bindings, bound_calls = plan or ({}, frozenset(), frozenset())
+    name = normalize(space.name)
+    clsname = '_c_' + name
+    attrs = dict(_name=name, _mx_params=params, _mx_children=children,
+                 _mx_cell_names=tuple(map(normalize, space.cells)),
+                 _mx_shared=space.fullname in locked, _mx_slotted=use_slots,
+                 _mx_refs=refs, _mx_formulas=specs, _mx_bindings=bindings,
+                 _mx_builtins={key: _BUILTINS[key] for spec in specs.values()
+                               for key in spec.bare_builtins},
+                 _mx_facade=any(spec.facade_lookup for spec in specs.values()),
+                 _mx_bound_calls=bound_calls,
+                 _mx_mirrored=(bindings - (_BUILTIN_NAMES | {'_cells', '_self'})
+                               if use_slots else frozenset()),
+                 _mx_translation_reasons=reason if isinstance(reason, dict) else {},
+                 _mx_direct_reason=('mixed' if reason else 'direct') if plan else (
+                     reason if isinstance(reason, str) else next(iter(reason.values()), 'no formulas')))
+    if use_slots:
+        slots = dict.fromkeys([child._name for child in children]
+                              + [r[0] for r in refs] + list(scope))
+        for key in slots:
+            if key in attrs['_mx_cell_names']:
+                raise ValueError(f"{space.fullname} cannot be exported with use_slots=True: "
+                                 f"the name {key!r} also defines a Cells. "
+                                 "Rename one of the two, or pass use_slots=False.")
+        attrs['__slots__'] = tuple(slots)
+    if space.formula:
+        sig = space.formula.signature
+        required = sum(p.default is Parameter.empty for p in sig.parameters.values())
+        attrs['_mx_unpack'] = 'never' if len(params) == required == 1 else 'always' if required > 1 else 'tuple'
+        attrs['__call__'] = FunctionType(_item_code(params), _ADAPTER_GLOBALS, '__call__',
+                                         space.formula.func.__defaults__)
+    base = _ItemSpace if space.formula else _Space
+    if len(specs) == len(space.cells):
+        cls, adapted = type(clsname, (base,), attrs), {}
+    else:
+        cls, adapted = _adapted_formulas(space, public_names(space.refs), specs, clsname, base, attrs)
+    cls._mx_adapted = adapted
+    for key, spec in specs.items():
+        setattr(cls, key, _public_method(clsname, key, spec.params, spec.defaults,
+                                        spec.doc, spec.annotations))
+    for key, (_, spec) in adapted.items():
+        if spec.cached:
+            setattr(cls, key, _public_method(clsname, key, spec.params, spec.defaults,
+                                            spec.doc, spec.annotations))
+    return cls
+
+
+def _build(model, use_slots):
+    inputs = {}
+    locked = _shared_spaces(model)
+    children = tuple(_space_type(model.spaces[name], set(), use_slots, locked, inputs)
+                     for name in public_names(model.spaces))
+    refs = _reference_plan(model, inputs)
+    cls = type('_c_' + normalize(model.name), (_Model,), {})
+    result = cls(normalize(model.name), model.path if model.path is not None else Path.cwd(), children)
+    # Copy once to retain aliases, including aliases inside object columns.
+    inputs = pickle.loads(pickle.dumps(inputs, protocol=pickle.HIGHEST_PROTOCOL))
     tables = {}
     if _free_threaded():
-        for value in (*inputs.values(), *values.values()):
+        for value in inputs.values():
             if _is_table(value):
-                table = _ThreadTable(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
-                table.value = value  # Preserve aliases in the initial input graph.
+                table = _thread_table(value)
                 tables[id(value)] = table
     for obj in result._mx_walk():
-        obj._mx_assign_refs(inputs, values)
+        for name, kind, value, _ in refs if obj is result else type(obj)._mx_refs:
+            if kind == 'path':
+                value = _mx_sys.BaseSpace._mx_get_object(obj, value)
+            elif kind == 'module':
+                value = import_module(value)
+            elif kind == 'input':
+                value = inputs[value]
+            setattr(obj, name, value)
         if tables:
             _isolate_refs(obj, tables)
-        if plan:
-            _bind_direct(obj)
     if model.macros:
-        macros = {MODEL_VAR: result, normalize(model.name): result}
-        exec(MacroTranslator(model).macro_defs, macros)
+        macros = {'mx_model': result, normalize(model.name): result}
+        for name, macro in model.macros.items():
+            formula = macro.formula
+            if formula and formula.source:
+                exec(formula.source, macros)
+            else:
+                macros[normalize(name)] = lambda *args, **kwargs: None
         result._mx_macros = {name: macros[normalize(name)] for name in model.macros}
         for name, macro in result._mx_macros.items():
             if not hasattr(result, name):

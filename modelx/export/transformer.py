@@ -12,7 +12,6 @@
 # You should have received a copy of the GNU Lesser General Public
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
-import builtins
 import sys
 import textwrap
 from collections import namedtuple
@@ -27,6 +26,8 @@ from libcst.metadata import (
     Scope, GlobalScope, ClassScope, FunctionScope, ComprehensionScope,
     ParentNodeProvider)
 import libcst.matchers as m
+
+from ._structure import formula_builtin_names
 
 # The name of the instance in the methods that the exporter generates.
 # It is not ``self``, because a formula may use that name for anything: a
@@ -173,8 +174,7 @@ class FormulaTransformer(m.MatcherDecoratableTransformer):
         ]
         self.global_names = set()
 
-        self.builtins = set(n for n in builtins.__dict__.keys()
-                            if n[:2] != '__' or n[-2:] != '__')
+        self.builtins = formula_builtin_names()
 
         # state variables
         self.func_level = 0
@@ -378,3 +378,21 @@ def lambda_to_func(source, name):
     )
 
 
+
+
+def formula_sources(space, refs, skip=()):
+    """Build the source and symbol context for formula translation."""
+    from modelx.core.cells import Cells
+
+    # Keep declarations for References and for any already prepared Cells.
+    lines = [name + ' = None' for name in refs]
+    for name, cell in space.cells.items():
+        if name in skip:
+            lines.append(name + ' = None')
+        else:
+            source = cell.formula.source
+            lines.append(lambda_to_func(source, name) if is_lambda_expr(source) else source)
+    cells = frozenset(name for members in (space.cells, space.refs)
+                      for name, value in members.items() if isinstance(value, Cells))
+    cacheless = frozenset(name for name, cell in space.cells.items() if not cell.is_cached)
+    return '\n'.join(lines), cells, cacheless

@@ -286,12 +286,12 @@ def test_direct_multi_argument_keys_and_recursive_failure(use_slots, bounded_pyt
 
 @pytest.mark.parametrize("use_slots", [True, False])
 def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use_slots):
-    from modelx.export.fast import _MemoryTranslator
+    from modelx.export import fast
 
     def unexpected_translation(*args):
         pytest.fail("direct Space went through formula translation")
 
-    monkeypatch.setattr(_MemoryTranslator, "_transform", staticmethod(unexpected_translation))
+    monkeypatch.setattr(fast, "_adapted_formulas", unexpected_translation)
     with closing(mx.new_model()) as model:
         p = model.new_space("P", formula="lambda i: None")
         p.scale = 2
@@ -302,12 +302,15 @@ def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use
         p.new_cells("total", "lambda n: total(n-1) + n if n else 0")
         p.new_cells("empty", "lambda: None")
         p.new_cells("uncached", "lambda: []", is_cached=False)
+        p.new_cells("read_value", "lambda x: value(x)", is_cached=False)
         p.alias = amount
 
         with model.execution("fast", use_slots=use_slots) as view:
             item = view.P[3]
             alias = item.alias
-            uncached = item._mx_namespace["uncached"]
+            assert item._mx_namespace is None
+            item.uncached()
+            uncached = item._mx_methods["uncached"]
             assert uncached.__code__ is p.uncached.formula.func.__code__
             assert item._mx_methods["amount"].__self__.evaluate.__code__ is amount.formula.func.__code__
             assert uncached.__globals__ is item._mx_namespace
@@ -332,7 +335,7 @@ def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use
             if not use_slots:
                 original = item.value
                 item.value = lambda x: "override"
-                assert item._mx_namespace["value"](2) == "override"
+                assert item.read_value(2) == "override"
                 assert original(1) is float_first
                 del item.value
                 assert item.value(1) is float_first
@@ -466,3 +469,95 @@ def test_shared_pandas_reference(use_slots):
             assert held.read_ref() is m.Data.rates
             with pytest.raises(AttributeError):
                 del held.missing
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_deleted_builtin_reference_in_active_and_suspended_formula(use_slots):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("Input")
+        space.sum = max
+        space.new_cells("read", """\
+def read():
+    del _self.sum
+    try:
+        return sum((2, 3))
+    except AttributeError:
+        return -1
+""")
+        space.new_cells("deferred", "def deferred():\n    yield sum((2, 3))")
+        with model.execution("fast", use_slots=use_slots) as view:
+            iterator = view.Input.deferred()
+            assert view.Input.read() == -1
+            with pytest.raises(AttributeError, match="sum"):
+                next(iterator)
+
+
+def test_unslotted_dictionary_updates_resolve_on_space():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.factor = 3
+        space.new_cells("read", "lambda n: factor * n")
+        with model.execution("fast", use_slots=False) as view:
+            assert view.S.read(2) == 6
+            vars(view.S)["factor"] = 7
+            assert view.S.read(3) == 21
+            assert view.S.read(2) == 6
+
+
+def test_direct_start_can_skip_exporter_and_native_imports():
+    import subprocess
+
+    subprocess.run([sys.executable, "-c", """\
+import sys
+
+class Block:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {'modelx.export.exporter', 'modelx.export._fastcache', 'libcst'}:
+            raise AssertionError(fullname)
+
+sys.meta_path.insert(0, Block())
+import modelx as mx
+from contextlib import closing
+with closing(mx.new_model()) as model:
+    p = model.new_space('Projection', formula='lambda i=2: None')
+    p.new_cells('value', 'lambda: i + 1')
+    with model.execution('fast') as view:
+        assert view.Projection().value() == 3
+        assert view.Projection[5].value() == 6
+"""], check=True)
+
+
+def test_forwarding_shared_tables_preserves_identity_in_each_worker():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.table = pd.DataFrame({"x": [1, 2]})
+        space.new_cells("first", "lambda: table")
+        space.new_cells("second", "lambda: first()")
+        with model.execution("fast") as view:
+            def get():
+                frame = view.S.second()
+                assert frame is view.S.first() is view.S.table
+                return frame
+
+            with ThreadPoolExecutor(1) as pool:
+                worker = pool.submit(get).result()
+
+            main = get()
+            pd.testing.assert_frame_equal(worker, main)
+            if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
+                assert worker is not main
+
+
+def test_reentry_updates_bindings_independently_of_cached_analysis():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.new_cells("read", "lambda: sum((2, 3))", is_cached=False)
+        with model.execution("fast") as before:
+            assert before.S.read() == 5
+        space.sum = max
+        with model.execution("fast") as after:
+            assert after.S.read() == 3
+        space.read.formula = "lambda: sum((7, 8))"
+        with model.execution("fast") as edited:
+            assert edited.S.read() == 8
+        assert before.S.read() == 5 and after.S.read() == 3

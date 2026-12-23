@@ -561,7 +561,7 @@ class Model(IOSpecOperation, EditableParent):
                     compression=compression, compresslevel=compresslevel)
 
     def execution(self, mode, *, use_slots=True):
-        """Return a context manager for an in-memory export of this Model.
+        """Return a context manager for an independent execution snapshot.
 
         Use the returned model to calculate with a separate cache::
 
@@ -580,14 +580,16 @@ class Model(IOSpecOperation, EditableParent):
         With the GIL disabled, shared cached Cells returning a pandas
         DataFrame, Series or Index directly, and direct references to
         these objects, provide a private copy per reading thread. The
-        shared formula still runs once. Budget for these copies and
+        shared formula still runs once. A Cell forwarding one of these tables
+        preserves its identity within the reading thread. Budget for the copies and
         the serialized snapshot. Treat inputs as read-only. This does
         not isolate tables inside arbitrary containers or global state.
 
         Fast reuses the original Python code for formulas whose bindings and
-        signature can be preserved. Other formulas use export's translation
-        and Python cache wrappers. Space-wide binding conflicts can require
-        translating all formulas in the affected Space.
+        signatures can be preserved. Other formulas use export's scoped
+        translation with Fast's caches. Formula functions and result stores
+        are initialized when a Space first calculates a Cell. Fast captures
+        ordinary Python builtin bindings when it prepares a view.
         Macros are available on the returned object and in its
         ``_mx_macros`` mapping, which also includes macros whose names are
         already model attributes. Its path is the source model's path or the
