@@ -3,7 +3,7 @@ import ast
 import builtins
 from contextlib import contextmanager
 from functools import lru_cache, wraps
-from inspect import Parameter, signature
+from inspect import Parameter
 from pathlib import Path
 from types import CodeType, FunctionType, MemberDescriptorType, MethodType
 from typing import NamedTuple, Optional
@@ -492,9 +492,8 @@ class _ZeroMemo:
         return self.value
 
 
-def _direct_cache(formula, spec, lock, isolate):
+def _cell_cache(formula, count, lock, isolate):
     evaluate = _snapshot(formula) if isolate else formula
-    count = len(spec.params)
     if not count:
         store = _ZeroMemo(evaluate, lock)
         memo = store.read
@@ -554,10 +553,9 @@ def _bind_direct(obj):
     for name, spec in cls._mx_formulas.items():
         namespace['__builtins__'] = _BUILTINS if cls._mx_slotted and spec.stable_globals else fallback
         formula = FunctionType(spec.code, facade if spec.facade_lookup else namespace, name, spec.defaults)
-        methods[name] = _direct_cache(formula, spec, lock, isolate) if spec.cached else formula
-    for name, (formula, spec) in cls._mx_adapted.items():
-        formula = MethodType(formula, obj)
-        methods[name] = _direct_cache(formula, spec, lock, isolate) if spec.cached else formula
+        methods[name] = _cell_cache(formula, len(spec.params), lock, isolate) if spec.cached else formula
+    for name, (formula, count) in cls._mx_adapted.items():
+        methods[name] = _cell_cache(MethodType(formula, obj), count, lock, isolate)
     namespace['__builtins__'] = fallback
     # Unslotted dictionaries are mutable without calling __setattr__. Resolve
     # their names on the Space itself, including Cells shadowed by an override.
@@ -573,32 +571,34 @@ def _bind_direct(obj):
 def _translated_source(source, cells, cacheless):
     from .transformer import FormulaTransformer
 
-    return FormulaTransformer(source, cells, cacheless).transformed.code
+    translator = FormulaTransformer(source, cells, cacheless)
+    return translator.transformed.code, translator.func_attrs
 
 
 def _adapted_formulas(space, refs, direct, clsname, base, attrs):
     from .transformer import formula_sources
 
-    source = _translated_source(*formula_sources(space, refs, direct))
+    source, signatures = _translated_source(*formula_sources(space, refs, direct))
     ns = {'__name__': __name__, '_base': base, '_layout': attrs}
     header = f'class {clsname}(_base):\n    locals().update(_layout)\n'
+    cached = {normalize(name) for name, cell in space.cells.items() if cell.is_cached}
+    wrappers = []
+    for name, sig in signatures.items():
+        if normalize(name) in cached:
+            params = ', ' + sig.param_str if sig.params else ''
+            wrappers.append(
+                f'def {name}(_self{params}):\n'
+                f'    return (_self._mx_initialize_methods() if _self._mx_methods is None\n'
+                f'            else _self._mx_methods)[{normalize(name)!r}]({sig.arg_str})\n')
     # Class scope is necessary for Python's private-name and __class__ rules.
-    exec(compile(header + indent(source, '    '),
+    exec(compile(header + indent(source + '\n' + '\n'.join(wrappers), '    '),
                  f'<modelx {space.fullname}>', 'exec'), ns)
     cls = ns[clsname]
     result = {}
-    for name, cell in space.cells.items():
-        if name in direct:
-            continue
-        cached = cell.is_cached
-        name = normalize(name)
-        formula = getattr(cls, '_f_' + name if cached else name)
-        params = tuple(signature(formula).parameters)[1:]
-        annotations = {k: v for k, v in formula.__annotations__.items() if k in params or not cached}
-        spec = _FormulaSpec(formula.__code__, params, formula.__defaults__,
-                            formula.__doc__ if not cached else None, annotations, cached, False, False,
-                            frozenset())
-        result[name] = formula, spec
+    for name, sig in signatures.items():
+        key = normalize(name)
+        if key in cached:
+            result[key] = getattr(cls, '_f_' + key), len(sig.params)
     return cls, result
 
 
@@ -666,10 +666,6 @@ def _space_type(space, parent_params, use_slots, locked, inputs):
     for key, spec in specs.items():
         setattr(cls, key, _public_method(clsname, key, spec.params, spec.defaults,
                                         spec.doc, spec.annotations))
-    for key, (_, spec) in adapted.items():
-        if spec.cached:
-            setattr(cls, key, _public_method(clsname, key, spec.params, spec.defaults,
-                                            spec.doc, spec.annotations))
     return cls
 
 

@@ -7,14 +7,14 @@ D=devnotes/fast-functools-cache
 export PYTHONPATH="$PWD:$PWD/benchmarks"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 python -m pip install -e . lifelib==0.17.6 numpy==2.3.5 pandas==3.0.6 openpyxl scipy pytest psutil
-python -c 'import modelx.export._fastcache'
 python "$D/checks/keys.py"
 python "$D/checks/products.py" MYGA_US_SEC
-python "$D/pilot/replay.py" --repeats 6
+python benchmarks/bench_fast_direct.py --repeats 10 --cold-repeats 5
 ```
 
-The [public replay](pilot/replay.py) uses [bench_execution.py](../../benchmarks/bench_execution.py) to stage lifelib inputs, compute one full `result_cf()` per policy and verify the complete report digest across three engines. It binds the pilot to an open model. It warms each engine once and rotates measurement order. Its adapter has no registry and relies on the common final GC. Compare both `wall_ms` and `with_gc_ms`. This adapter is unsuitable for testing repeated lookup, multithreading or deletion semantics. The pilot's model-specific checks stay outside the runtime.
+The current benchmark records independent engine snapshots, input and output digests, first entry in fresh interpreters, re-entry with loaded dependencies, empty ItemSpace allocations and warm batch samples. Use one logical CPU for serial runs and compare both `wall_ms` and `with_gc_ms`.
 
+The native descriptor is historical. For the prior matched C/Python control, check out [24de242](https://github.com/alexeybaran/modelx/commit/24de24203c6dd38d51c71eba1fbd66a033c9775d) in a separate worktree and interpreter environment, install that checkout and run `python benchmarks/bench_fast_direct.py Term_UK_SEC --engines fast_python fast_c --repeats 16`. The original [pilot replay](pilot/replay.py) also belongs to the class-based comparison.
 ## Check the recorded evidence offline
 
 ```sh
@@ -26,9 +26,9 @@ Both commands use the standard library. The first reconciles baseline medians, c
 
 ## Test the candidate
 
-- Run both native and portable builds. A portable build uses `MODELX_PURE_PYTHON=1` during installation in a clean checkout without previously built extensions. Record the callable actually used. Run the full [test matrix](../../.github/workflows/python-package.yml) with the corresponding dependencies, including QuantLib on supported GIL-on builds. Pin lifelib 0.17.6 when validating saved hashes.
+- Use the Python-only distribution from a clean checkout. Run the full [test matrix](../../.github/workflows/python-package.yml) with the corresponding dependencies, including QuantLib on supported GIL-on builds. Pin lifelib 0.17.6 when validating saved hashes.
 - For [mixed.py](checks/mixed.py), use a separate CPython 3.12 environment with pandas 2.2.3, NumPy 2.3.5, QuantLib 1.44, SciPy and openpyxl. The two numbers are the zero-based shard and shard count. `0 1` runs all 28 cases. Compare engine results inside each JSON record. The script captures exceptions, so process exit alone does not imply parity. The probes cover selected calls and use smaller inputs for BasicTerm_M and some CashValue examples.
-- Use a 3.14t environment with the GIL disabled for the parallel commands. Install dependencies there too and point `python3.14t` at that interpreter. Rebuild extensions for that ABI. For stability testing run the three stress products in separate processes under both builds.
+- Use a 3.14t environment with the GIL disabled for the parallel commands. Install dependencies there too and point `python3.14t` at that interpreter. For stability testing run the three stress products in separate processes.
 
 ```sh
 python -m pytest modelx/tests
@@ -47,9 +47,7 @@ done
 
 ```sh
 python benchmarks/bench_execution.py --live --locked --repeats 5
-python "$D/baseline/expanded.py"
-PYTHON_GIL=0 python3.14t "$D/baseline/expanded.py"
-PYTHON_GIL=0 python3.14t "$D/baseline/pools.py"
+PYTHON_GIL=0 python3.14t benchmarks/bench_fast_direct.py --repeats 10 --workers 1 2 4
 ```
 
 The baseline runners target the original class implementation. They assert the native descriptor is present and disable it temporarily to measure the Python control. Run them on the parent commit with these scripts or directly on this handoff. Adapt the runner to select the direct candidate internally and verify its use on real formula calls. The `--locked` option creates an additional disk-export control only.

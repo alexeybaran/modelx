@@ -561,3 +561,17 @@ def test_reentry_updates_bindings_independently_of_cached_analysis():
         with model.execution("fast") as edited:
             assert edited.S.read() == 8
         assert before.S.read() == 5 and after.S.read() == 3
+
+
+def test_adapted_signatures_follow_export(tmp_path):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        definition = "def %s(x=1, *, extra=2):\n    return x + extra"
+        space.new_cells("cached", definition % "cached")
+        space.new_cells("uncached", definition % "uncached", is_cached=False)
+        exported = import_export(model, tmp_path, "adapted_signatures").mx_model.S
+        with model.execution("fast") as view:
+            assert inspect.signature(view.S.cached) == inspect.signature(exported.cached)
+            assert inspect.signature(view.S.uncached) == inspect.signature(exported.uncached)
+            assert view.S.cached(3, extra=8) == exported.cached(3, extra=8)
+            assert view.S.uncached(3, extra=8) == exported.uncached(3, extra=8) == 11
