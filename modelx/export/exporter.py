@@ -521,7 +521,7 @@ class SpaceTranslator(ParentTranslator):
     _v_space_params_{name} = [{space_param_list}]
 
 
-    class _c_{name}(_mx_sys.BaseSpace):
+    class _c_{name}(_mx_sys.{base_class}):
     {slots_decl}
         def __init__({SELF}, parent):
 
@@ -646,7 +646,7 @@ class SpaceTranslator(ParentTranslator):
 
                 {SELF}._mx_assign_params(_mx_s, {args})
                 _mx_s._mx_roots.extend({SELF}._mx_roots)
-                _mx_s._mx_roots.append(_mx_root)
+                _mx_s._mx_roots.append(_mx_root){bind_item}
 
             {SELF}._mx_itemspaces[_mx_key] = _mx_root
             return _mx_root
@@ -683,7 +683,7 @@ class SpaceTranslator(ParentTranslator):
 
                 {SELF}._mx_assign_params(_mx_s, {args})
                 _mx_s._mx_roots.extend({SELF}._mx_roots)
-                _mx_s._mx_roots.append(_mx_root)
+                _mx_s._mx_roots.append(_mx_root){bind_item}
 
             {SELF}._mx_itemspaces[_mx_key] = _mx_root
             return _mx_root
@@ -736,7 +736,7 @@ class SpaceTranslator(ParentTranslator):
         trans = FormulaTransformer(source, cells, cacheless)
         return trans.func_attrs, trans.transformed.code
 
-    def _get_class_def(self, space: BaseSpace):
+    def _formula_defs(self, space):
 
         # Generate source.
         # To make sure to prefix refs with '_self.' that have builtin names,
@@ -764,6 +764,16 @@ class SpaceTranslator(ParentTranslator):
 
         attrs_by_name, methods = self._transform(
             source, frozenset(cells), frozenset(cacheless))
+        return attrs_by_name, methods, cacheless
+
+    def _base_class(self, space):
+        return 'BaseSpace'
+
+    def _bind_item(self, space):
+        return ''
+
+    def _get_class_def(self, space: BaseSpace):
+        attrs_by_name, methods, cacheless = self._formula_defs(space)
 
         locked = space.fullname in self.locked_spaces
 
@@ -854,6 +864,7 @@ class SpaceTranslator(ParentTranslator):
                 args=attrs.arg_str,
                 params=attrs.param_str,
                 idx_args=attrs.key_str,
+                bind_item=self._bind_item(space),
                 param_copies=textwrap.indent(
                     self.param_assigns(attrs.params, copy=True), ' ' * 4),
                 param_assigns=textwrap.indent(
@@ -873,6 +884,7 @@ class SpaceTranslator(ParentTranslator):
         return self.class_template.format(
             SELF=SELF_NAME,
             name=space.name,
+            base_class=self._base_class(space),
             slots_decl=self.slots_decl(space, slot_names, class_names),
             cells_name_list=textwrap.indent(self.cells_name_list(space), ' ' * 4),
             space_param_list=textwrap.indent(self.space_param_list(space), ' ' * 4),

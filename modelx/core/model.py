@@ -584,12 +584,14 @@ class Model(IOSpecOperation, EditableParent):
         the serialized snapshot. Treat inputs as read-only. This does
         not isolate tables inside arbitrary containers or global state.
 
-        The default slotted classes use the optional CPython accelerator
-        when installed. With ``use_slots=False``, the generated Python
-        wrappers are used instead. Macros are methods of the returned
-        object. Its path is the source model's path or the current working
-        directory for an unsaved model. The snapshot is independent and
-        remains alive as long as references to it are held.
+        Eligible Spaces run the original Python formula code with a cache
+        per cached Cells. Other Spaces use export's translated formulas
+        and Python cache wrappers.
+        Macros are available on the returned object and in its
+        ``_mx_macros`` mapping, which also includes macros whose names are
+        already model attributes. Its path is the source model's path or the
+        current working directory for an unsaved model. The snapshot is
+        independent and remains alive as long as references to it are held.
         """
         from modelx.export.fast import execution
         return execution(self, mode, use_slots)

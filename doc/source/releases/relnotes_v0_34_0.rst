@@ -17,10 +17,10 @@ Enhancements
 ============
 
 * :meth:`~modelx.core.model.Model.execution` builds a separate in-memory
-  model with the same formula translation and slotted classes as export.
+  model with the export interface and slotted Spaces by default.
   Use ``with model.execution("fast") as fast:`` and call Cells on ``fast``.
-  An optional native cache accelerator is used by default on supported
-  CPython installations.
+  Eligible Spaces bind the original formula code directly. Other Spaces
+  use translated formulas and Python cache wrappers.
 
 * Tools can tell what a value is from the name of its class
   (:ref:`toolapi-kinds`). A tool first checks that

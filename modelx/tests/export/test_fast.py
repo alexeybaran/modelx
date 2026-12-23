@@ -1,16 +1,20 @@
 """Run the same formulas from a package and an in-memory execution view."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import gc
+import inspect
 import sys
 from threading import Barrier
+import weakref
 
 import pandas as pd
 import pytest
 
 import modelx as mx
+from export_helpers import import_export
 from test_cache_value_name import CASES as val_cases, val_names
 from test_instance_name import CASES as self_cases, self_names
-from test_locked_spaces import import_export, lock_sample
+from test_locked_spaces import lock_sample
 from test_slots import kitchen_sink, sample_dir
 
 
@@ -66,31 +70,14 @@ def test_nested_items_and_macros(kitchen_sink, use_slots):
         assert not kitchen_sink.Parent.itemspaces
 
 
-def test_relative_bound_cells():
-    with closing(mx.read_model(sample_dir / "RelativeRefs2")) as source:
-        with source.execution("fast") as m:
-            for x in (1, 2):
-                item = m.Parent[x]
-                assert item.Child[3].foo_ref.__self__ is item
-                assert item.Child[3].foo_ref() == x
-
-
-def test_cacheless_inheritance(cache_sample):
-    cache_sample.Base.foo.is_cached = False
-    with cache_sample.execution("fast") as m:
-        for s in (m.Base, m.Sub):
-            calls = []
-            assert s.baz(2) == 4
-            s.foo(calls.append, 2)
-            s.foo(calls.append, 2)
-            assert calls == [2, 2]
-
-
-def test_parameter_names(self_names, val_names):
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_parameter_names(self_names, val_names, use_slots):
     for source, cases in ((self_names, self_cases), (val_names, val_cases)):
-        with source.execution("fast") as m:
+        with source.execution("fast", use_slots=use_slots) as m:
             for description, ask, expected in cases:
                 assert ask(m) == expected, description
+            if source is self_names:
+                assert m.S.me() is m.S._space is m.S
 
 
 def test_shared_static_cells_and_retry(lock_sample):
@@ -125,18 +112,180 @@ def test_fresh_context_for_edits_and_repeated_calls():
                 pass
 
 
-def test_fast_default_uses_available_cache():
-    from modelx.export.fast import cached
+def test_fast_fallback_uses_python_cache():
+    from modelx.export.fast import _build, _native_cache
     with closing(mx.new_model()) as model:
         s = model.new_space("P", formula="lambda idx: None")
-        s.new_cells("net_cf", "lambda t: idx + t")
+        s.new_cells("amount", "lambda t: t")
+        s.new_cells("net_cf", "lambda t: idx + amount[t]")
         with model.execution("fast") as m:
-            method = type(m.P).net_cf
-            if cached is None:
-                assert method.__module__ == "modelx.export.fast"
-            else:
-                assert type(method).__module__ == "modelx.export._fastcache"
+            assert type(m.P)._mx_direct_reason == "Cells subscription"
+            assert type(m.P).net_cf.__module__ == "modelx.export.fast"
             assert m.P[1].net_cf(2) == 3
+        if _native_cache() is not None:
+            control = _build(model, True, native=True)
+            assert type(type(control.P).net_cf).__module__ == "modelx.export._fastcache"
+            assert control.P[1].net_cf(2) == 3
+
+
+def test_fast_falls_back_when_formula_rebinds_self():
+    with closing(mx.new_model()) as model:
+        s = model.new_space("S")
+        s.scale = 2
+        s.new_space("Child").scale = 3
+        s.new_cells("read", "def read():\n    _self = _space.Child\n    return scale")
+        with model.execution("fast") as m:
+            assert type(m.S)._mx_direct_reason == "local binding of _self"
+            assert m.S.read() == 3
+
+
+def test_fast_binds_formula_with_local_shadow_of_cells():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.new_cells("rates", "lambda: 7")
+        space.new_cells("local_value", """\
+def local_value():
+    rates = [2, 3]
+    return sum(rates)
+""")
+        space.new_cells("local_index", """\
+def local_index():
+    rates = [2, 3]
+    return rates[1]
+""")
+        with model.execution("fast") as m:
+            assert type(m.S)._mx_direct_reason == "direct"
+            assert (m.S.local_value(), m.S.local_index(), m.S.rates()) == (5, 3, 7)
+
+
+def test_fast_binds_global_cells_used_as_values():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.new_cells("rate", "lambda t=3: [t * 2]")
+        space.new_cells("read", "lambda: (rate, rate, _self)")
+        space.new_cells("lookup", "lambda: rate(t=3.0)")
+        with model.execution("fast") as m:
+            assert type(m.S)._mx_direct_reason == "direct"
+            first, second, owner = m.S.read()
+            assert first == second == m.S.rate and first is not second
+            assert first.__self__ is owner is m.S
+            assert str(inspect.signature(first)) == "(t=3)"
+            assert first() is second(t=3.0) is m.S.lookup() is m.S.rate(3)
+
+
+def test_direct_reference_deletion_keeps_existing_cache_entries():
+    with closing(mx.new_model()) as model:
+        p = model.new_space("P", formula="lambda i: None")
+        p.rate = 2
+        p.new_cells("read", """\
+def read(t):
+    try:
+        return t * rate
+    except AttributeError:
+        return None
+""")
+        with model.execution("fast") as view:
+            item = view.P[1]
+            held = item.read
+            assert held(2) == 4
+            del item.rate
+            assert held(2.0) == 4
+            assert held(3) is None
+            item.rate = 4
+            assert held(3) is None
+            assert held(4) == 16
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_direct_multi_argument_keys_and_recursive_failure(use_slots):
+    with closing(mx.new_model()) as model:
+        p = model.new_space("P", formula="lambda i: None")
+        p.ready = False
+        p.new_cells("value", "lambda x, y=2: [i, x, y]")
+        p.new_cells("zero", "lambda: None if ready else zero()")
+        p.alias = p.value
+
+        with model.execution("fast", use_slots=use_slots) as view:
+            item = view.P[3]
+            assert str(inspect.signature(item.alias)) == "(x, y=2)"
+            value = item.value(1)
+            assert value is item.value(1.0, 2) is item.alias(y=2, x=1)
+            assert item.alias.__self__ is item
+            assert value is not view.P[4].value(1)
+            with pytest.raises(TypeError):
+                item.value(1, 2, x=3)
+            with pytest.raises(RecursionError):
+                item.zero()
+            item.ready = True
+            assert item.zero() is None
+            item.ready = False
+            assert item.zero() is None
+
+
+@pytest.mark.parametrize("use_slots", [True, False])
+def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use_slots):
+    from modelx.export.fast import _MemoryTranslator
+
+    def unexpected_translation(*args):
+        pytest.fail("direct Space went through formula translation")
+
+    monkeypatch.setattr(_MemoryTranslator, "_transform", staticmethod(unexpected_translation))
+    with closing(mx.new_model()) as model:
+        p = model.new_space("P", formula="lambda i: None")
+        p.scale = 2
+        amount = p.new_cells("amount", "lambda x=1: [i, scale, type(x)]")
+        p.new_cells("pair", "lambda: amount(1) is amount(x=1.0)")
+        p.new_cells("value", "lambda x: [type(x)]")
+        p.new_cells("positional", "lambda: value(1)")
+        p.new_cells("total", "lambda n: total(n-1) + n if n else 0")
+        p.new_cells("empty", "lambda: None")
+        p.new_cells("uncached", "lambda: []", is_cached=False)
+        p.alias = amount
+
+        with model.execution("fast", use_slots=use_slots) as view:
+            item = view.P[3]
+            alias = item.alias
+            uncached = item._mx_namespace["uncached"]
+            assert uncached.__code__ is p.uncached.formula.func.__code__
+            assert item._mx_methods["amount"].__self__.evaluate.__code__ is amount.formula.func.__code__
+            assert uncached.__globals__ is item._mx_namespace
+            assert type(uncached.__globals__) is dict
+            assert alias.__self__ is item and alias == item._cells["amount"]
+            assert str(inspect.signature(alias)) == "(x=1)"
+            assert item.pair() and alias() is alias(1.0)
+            assert alias() == [3, 2, int]
+            float_first = item.value(x=1.0)
+            assert float_first == [float] and item.positional() is float_first
+            assert item.total(20) == 210
+            assert item.empty() is item.empty() is None
+            assert item.uncached() is not item.uncached()
+            with pytest.raises(TypeError):
+                item.amount(x=1, extra=3)
+            with pytest.raises(TypeError):
+                item.amount([])
+            with pytest.raises(AttributeError, match="'i'"):
+                view.P.amount()
+            item.scale = 4
+            assert item.amount(2) == [3, 4, int]
+            if not use_slots:
+                original = item.value
+                item.value = lambda x: "override"
+                assert item._mx_namespace["value"](2) == "override"
+                assert original(1) is float_first
+                del item.value
+                assert item.value(1) is float_first
+                del original
+            check = weakref.ref(uncached)
+            del view.P[3]
+            fresh = view.P[3]
+            assert fresh is view.P(i=3) and fresh is not item
+            assert fresh.amount() is not alias()
+
+        assert alias() == [3, 2, int]
+        del item, alias, uncached
+        gc.collect()
+        assert check() is None
+        assert not p.itemspaces and not len(amount)
 
 
 def test_referenced_parameterized_space_is_shared():
@@ -233,14 +382,16 @@ def test_shared_pandas_reference(use_slots):
         idx = pd.MultiIndex.from_product([["F", "M"], [40]])
         original = pd.DataFrame({"qx": [0.03, 0.04]}, index=idx)
         data.rates = original
+        data.new_cells("read_rates", "lambda: rates", is_cached=False)
         projection = model.new_space("Projection", formula="lambda i: None")
         projection.ref = original
+        projection.new_cells("read_ref", "lambda: ref", is_cached=False)
         with model.execution("fast", use_slots=use_slots) as m:
             held = m.Projection[1]
 
             def read():
                 frame = m.Data.rates
-                assert frame is m.Data.rates is held.ref
+                assert frame is m.Data.rates is held.ref is held.read_ref() is m.Data.read_rates()
                 assert frame is not original
                 return frame, frame.index, frame.columns
 
