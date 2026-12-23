@@ -128,7 +128,7 @@ def _direct_formulas(space, params):
     arities = {name: len(cell.formula.signature.parameters) for name, cell in cells.items()
                if cell.is_cached}
     bound_calls = set()
-    specs, bindings, referenced = {}, set(), set()
+    specs, bindings = {}, set()
     for name, cell in cells.items():
         formula = cell.formula
         f = formula.func
@@ -187,15 +187,12 @@ def _direct_formulas(space, params):
             return None, 'private global'
         facade_globals = globals_ & (names - cell_names)
         bindings.update(facade_globals)
-        referenced.update(globals_ & cell_names)
         specs[name] = _FormulaSpec(
             f.__code__, tuple(signature.parameters), f.__defaults__, f.__doc__, cell.is_cached,
             not (facade_globals - {'_self'}), bool(values & globals_))
     if not specs:
         return None, 'no formulas'
-    entries = frozenset(name for name, spec in specs.items()
-                        if spec.cached and name not in referenced and name not in bound_calls)
-    return (specs, frozenset(bindings), frozenset(bound_calls), entries), 'direct'
+    return (specs, frozenset(bindings), frozenset(bound_calls)), 'direct'
 
 
 class _FormulaBuiltins(dict):
@@ -424,11 +421,9 @@ def _bind_direct(obj):
             namespace[name] = getattr(obj, name)
     lock = getattr(obj, '_mx_lock', None)
     isolate = lock is not None and _free_threaded()
+    exact_builtins = not isolate and cls._mx_bindings.issubset(namespace)
     evaluators = []
-
-    def bind(name, exact_builtins):
-        nonlocal facade
-        spec = cls._mx_formulas[name]
+    for name, spec in cls._mx_formulas.items():
         switchable = (exact_builtins and not spec.facade_lookup and spec.cached
                       and len(spec.params) <= 1)
         exact = spec.stable_globals or switchable
@@ -441,30 +436,11 @@ def _bind_direct(obj):
             formula, store = _direct_cache(formula, spec, lock, isolate)
             if switchable and not spec.stable_globals:
                 evaluators.append(store)
-        return formula
-
-    # Shared Spaces and free-threaded builds bind before publishing the ItemSpace.
-    entries = cls._mx_entries if lock is None and not _free_threaded() else ()
-    exact_builtins = not isolate and cls._mx_bindings.issubset(namespace)
-    for name in cls._mx_formulas:
-        if name not in entries:
-            namespace[name] = bind(name, exact_builtins)
+        namespace[name] = formula
     namespace['__builtins__'] = fallback
-
     methods = namespace
-    if entries:
-        def bind_entry(name):
-            try:
-                return bind(name, cls._mx_bindings.issubset(namespace))
-            finally:
-                namespace['__builtins__'] = fallback
-
-        methods = _UnaryMemo()
-        methods.evaluate = bind_entry
-        methods.update((name, namespace[name]) for name in cls._mx_formulas if name not in entries)
     if cls._mx_bound_calls:
-        if methods is namespace:
-            methods = {name: namespace[name] for name in cls._mx_formulas}
+        methods = {name: namespace[name] for name in cls._mx_formulas}
         namespace.update((name, getattr(obj, name)) for name in cls._mx_bound_calls)
     obj._mx_namespace = namespace
     obj._mx_methods = methods
@@ -500,7 +476,7 @@ def _classes(parent, data, use_slots, locked, direct, reasons, native):
         cls._mx_cell_names = ns['_v_cells_names_' + normalize(name)]
         cls._mx_direct_reason = reasons.get(space.fullname, 'translated control')
         if space.fullname in direct:
-            cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls, cls._mx_entries = direct[space.fullname]
+            cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls = direct[space.fullname]
             for key, spec in cls._mx_formulas.items():
                 setattr(cls, key, _direct_method(key, spec))
             continue
