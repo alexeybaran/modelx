@@ -152,6 +152,11 @@ class _FormulaSpec(NamedTuple):
     bare_builtins: frozenset
 
 
+class _Translation(NamedTuple):
+    reason: str
+    whole_space: bool = False
+
+
 @lru_cache(maxsize=512)
 def _method_code(params):
     """Arrange for public calls to pass a complete positional key."""
@@ -188,9 +193,9 @@ def _direct_formulas(space, params):
     children = set(space.spaces)
     names = cell_names | refs | children | params | _SPECIAL_NAMES
     if any(normalize(name) != name for name in names):
-        return None, 'normalized name'
+        return None, {}, 'normalized name'
     if cell_names & (refs | children | params):
-        return None, 'overlapping cell binding'
+        return None, {}, 'overlapping cell binding'
 
     subscriptable_cells = cell_names | {name for name in refs if isinstance(space.refs[name], Cells)}
     arities = {name: len(cell.formula.signature.parameters) for name, cell in cells.items()
@@ -199,24 +204,23 @@ def _direct_formulas(space, params):
     specs, bindings = {}, set()
     reasons = {}
     for name, cell in cells.items():
-        spec, reason = _formula_spec(cell, cell_names, refs,
-                                     subscriptable_cells, arities)
+        spec, translation = _formula_spec(cell, cell_names, refs,
+                                          subscriptable_cells, arities)
         if spec is None:
-            if reason in {'global assignment or class definition', 'frame-dependent attribute',
-                          'frame-dependent global'}:
-                return None, {name: reason}
-            reasons[name] = reason
+            reasons[name] = translation.reason
+            if translation.whole_space:
+                return None, reasons, translation.reason
             continue
         spec, facade_globals, calls = spec
         specs[name] = spec
         bindings.update(facade_globals)
         bound_calls.update(calls)
     if not specs:
-        return None, reasons
+        return None, reasons, None
     # Translated Cells are available as ordinary bound methods in direct
     # formulas. Only a direct Cell can bypass its public method.
     bound_calls.intersection_update(specs)
-    return (specs, frozenset(bindings - specs.keys()), frozenset(bound_calls)), reasons
+    return (specs, frozenset(bindings - specs.keys()), frozenset(bound_calls)), reasons, None
 
 
 @lru_cache(maxsize=4096)
@@ -226,9 +230,9 @@ def _lexical_facts(source):
     if isinstance(node, ast.Expr):
         node = node.value
     if not isinstance(node, (ast.FunctionDef, ast.Lambda)) or getattr(node, 'decorator_list', ()):
-        return None, 'function definition'
+        return None, _Translation('function definition')
     if any(not isinstance(default, ast.Constant) for default in node.args.defaults):
-        return None, 'nonliteral default'
+        return None, _Translation('nonliteral default')
 
     annotated = [(a.arg, a.annotation) for a in node.args.args]
     annotated.append(('return', getattr(node, 'returns', None)))
@@ -239,22 +243,22 @@ def _lexical_facts(source):
         elif isinstance(value, ast.Name):
             annotations.append((key, True, value.id))
         elif value is not None:
-            return None, 'extended signature'
+            return None, _Translation('extended signature')
 
     nodes = tuple(ast.walk(node))
     calls = {n.func: n for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     call_shapes, subscriptions, values = set(), set(), set()
     for n in nodes:
         if isinstance(n, (ast.Global, ast.ClassDef)):
-            return None, 'global assignment or class definition'
+            return None, _Translation('global assignment or class definition', whole_space=True)
         if isinstance(n, ast.Attribute) and n.attr in _FRAME_ATTRS:
-            return None, 'frame-dependent attribute'
+            return None, _Translation('frame-dependent attribute', whole_space=True)
         identifier = (n.attr if isinstance(n, ast.Attribute) else n.arg if isinstance(n, ast.arg)
                       else n.id if isinstance(n, ast.Name) else None)
         if identifier and identifier.startswith('__') and not identifier.endswith('__'):
-            return None, 'private name'
+            return None, _Translation('private name')
         if identifier == '__debug__':
-            return None, 'compiler constant'
+            return None, _Translation('compiler constant')
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name):
             subscriptions.add(n.value.id)
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
@@ -272,32 +276,32 @@ def _lexical_facts(source):
         for symbol in scope.get_symbols():
             key = symbol.get_name()
             if key == '_self' and symbol.is_local():
-                return None, 'local binding of _self'
+                return None, _Translation('local binding of _self')
             if symbol.is_global() and symbol.is_referenced():
                 globals_.add(key)
     if globals_ & _FRAME_NAMES:
-        return None, 'frame-dependent global'
-    return (globals_, call_shapes, subscriptions, values, annotations), 'direct'
+        return None, _Translation('frame-dependent global', whole_space=True)
+    return (globals_, call_shapes, subscriptions, values, annotations), None
 
 
 def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
     formula = cell.formula
     f = formula.func
     if not formula.source or f.__closure__ or f.__code__.co_freevars:
-        return None, 'missing source or closure'
+        return None, _Translation('missing source or closure')
     if any(p.kind != Parameter.POSITIONAL_OR_KEYWORD or p.name == '_self'
            for p in formula.signature.parameters.values()):
-        return None, 'extended signature'
+        return None, _Translation('extended signature')
     facts, reason = _lexical_facts(formula.source)
     if facts is None:
         return None, reason
     globals_, calls, subscriptions, values, annotated = facts
     if subscriptions & globals_ & subscriptable_cells:
-        return None, 'Cells subscription'
+        return None, _Translation('Cells subscription')
     annotations = {}
     for key, is_name, value in annotated:
         if is_name and (value not in _BUILTIN_NAMES or value in refs or value in cell_names):
-            return None, 'extended signature'
+            return None, _Translation('extended signature')
         if key != 'return' or not cell.is_cached:
             annotations[key] = _BUILTINS[value] if is_name else value
 
@@ -309,7 +313,7 @@ def _formula_spec(cell, cell_names, refs, subscriptable_cells, arities):
                         f.__doc__ if not cell.is_cached else None, annotations, cell.is_cached,
                         not (facade_globals - {'_self'}), bool(values & globals_ & cell_names),
                         frozenset(globals_ & _BUILTIN_NAMES - refs - cell_names))
-    return (spec, facade_globals | (globals_ & cell_names), bound_calls), 'direct'
+    return (spec, facade_globals | (globals_ & cell_names), bound_calls), None
 
 
 class _FormulaBuiltins(dict):
@@ -625,7 +629,7 @@ def _space_type(space, parent_params, use_slots, locked, inputs):
     children = tuple(_space_type(space.spaces[name], scope, use_slots, locked, inputs)
                      for name in public_names(space.spaces))
     refs = _reference_plan(space, inputs)
-    plan, reason = _direct_formulas(space, scope)
+    plan, reasons, space_reason = _direct_formulas(space, scope)
     specs, bindings, bound_calls = plan or ({}, frozenset(), frozenset())
     name = normalize(space.name)
     clsname = '_c_' + name
@@ -639,9 +643,9 @@ def _space_type(space, parent_params, use_slots, locked, inputs):
                  _mx_bound_calls=bound_calls,
                  _mx_mirrored=(bindings - (_BUILTIN_NAMES | {'_cells', '_self'})
                                if use_slots else frozenset()),
-                 _mx_translation_reasons=reason if isinstance(reason, dict) else {},
-                 _mx_direct_reason=('mixed' if reason else 'direct') if plan else (
-                     reason if isinstance(reason, str) else next(iter(reason.values()), 'no formulas')))
+                 _mx_translation_reasons=reasons, _mx_space_reason=space_reason,
+                 _mx_direct_reason=('mixed' if reasons else 'direct') if plan else (
+                     space_reason or next(iter(reasons.values()), 'no formulas')))
     if use_slots:
         slots = dict.fromkeys([child._name for child in children]
                               + [r[0] for r in refs] + list(scope))

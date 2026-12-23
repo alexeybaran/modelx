@@ -155,6 +155,7 @@ def coverage(view, key, two):
                                 for name in type(space)._mx_cell_names),
             "reason": type(space)._mx_direct_reason,
             "translated": type(space)._mx_translation_reasons,
+            "space_reason": type(space)._mx_space_reason,
         }
         for space in view._mx_walk(skip_self=True)
     }
