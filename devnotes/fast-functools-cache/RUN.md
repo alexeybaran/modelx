@@ -14,7 +14,9 @@ python benchmarks/bench_fast_direct.py --repeats 10 --cold-repeats 5
 
 The current benchmark records independent engine snapshots, input and output digests, first entry in fresh interpreters, re-entry with loaded dependencies, empty ItemSpace allocations and warm batch samples. Use one logical CPU for serial runs and compare both `wall_ms` and `with_gc_ms`.
 
-The native descriptor is historical. For the prior matched C/Python control, check out [24de242](https://github.com/alexeybaran/modelx/commit/24de24203c6dd38d51c71eba1fbd66a033c9775d) in a separate worktree and interpreter environment, install that checkout and run `python benchmarks/bench_fast_direct.py Term_UK_SEC --engines fast_python fast_c --repeats 16`. The original [pilot replay](pilot/replay.py) also belongs to the class-based comparison.
+Use `--catalog` to benchmark the original policy rows for all 76 country products. Pass individual product names with that flag to run a subset. The benchmark reports the effective locks and verifies both engines see the same outputs.
+
+The native descriptor is historical. For the prior matched C/Python control, check out [24de242](https://github.com/alexeybaran/modelx/commit/24de24203c6dd38d51c71eba1fbd66a033c9775d) in a separate worktree and interpreter environment, install that checkout and run `python benchmarks/bench_fast_direct.py Term_UK_SEC --engines fast_python fast_c --repeats 16` from that checkout. Its Python control runs generated wrappers. The current benchmark calls the optional native control `export_c` because it applies the historical descriptor to a disk export. The original [pilot replay](pilot/replay.py) uses the historical in-memory implementation.
 ## Check the recorded evidence offline
 
 ```sh

@@ -1,4 +1,4 @@
-"""Compare disk export and three Fast backends on the same lifelib inputs."""
+"""Compare Fast and disk export on the same lifelib inputs."""
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
+import shutil
 from statistics import median
 import sys
 import subprocess
@@ -24,8 +26,10 @@ import psutil
 from bench_execution import COPIES, checksum, gil_enabled, inputs, lifelib, mx, np, pd
 from modelx.export import fast
 
-ENGINES = ("export", "fast_c", "fast_python", "direct")
+ENGINES = ("export", "export_c", "direct")
 PRODUCTS = (*COPIES, "NestedFallback")
+REFERENCE = (Path(__file__).resolve().parents[1]
+             / "devnotes/fast-functools-cache/checks/reference.json")
 
 
 def sample():
@@ -39,12 +43,18 @@ def sample():
     return model
 
 
-def stage(root, name, copies):
+def stage(root, name, copies, catalog):
     if name == "NestedFallback":
         with closing(sample()) as source:
             source.write(root / name)
         return range(24 * (copies or 1))
-    return inputs(root, name, copies or COPIES[name])
+    if name in COPIES and not catalog:
+        return inputs(root, name, copies or COPIES[name])
+    source = next((Path(lifelib.__file__).parent / "libraries").glob(f"*/products/*/{name}"))
+    shutil.copytree(source, root / name)
+    for path in source.parent.glob("*.csv"):
+        shutil.copyfile(path, root / path.name)
+    return catalog[name]
 
 
 def millis(start):
@@ -76,14 +86,13 @@ def add_native_control(source, root, locked):
                 f.write("\n" + "\n".join(lines) + "\n")
 
 
-def setup(engine, source, root, slots, stack):
+def setup(engine, source, root, slots, stack, key, locked):
     if engine != "direct":
-        locked = ["Data"] if "Data" in source.spaces else []
         package = "_direct_bench_" + engine
         out = root / package
         started = perf_counter()
         source.export(out, use_slots=slots, locked_spaces=locked)
-        if engine == "fast_c":
+        if engine == "export_c":
             add_native_control(source, out, fast.resolve_locked_spaces(source, locked))
         write = millis(started)
         sys.path.insert(0, str(root))
@@ -104,6 +113,8 @@ def setup(engine, source, root, slots, stack):
     fast._lexical_facts.cache_clear()
     fast._method_code.cache_clear()
     fast._item_code.cache_clear()
+    fast._item_definition.cache_clear()
+    fast._literal_space_defaults.cache_clear()
     started = perf_counter()
     view = build()
     first = millis(started)
@@ -112,20 +123,30 @@ def setup(engine, source, root, slots, stack):
     reentry = millis(started)
     del second
 
-    cell = source.Projection.result_cf
+    projection = source.Projection
+    cell = projection.result_cf
     original = cell.formula.source
-    edited = (original.replace("lambda:", "lambda :", 1) if original.startswith("lambda")
-              else original.replace("result_cf(", "result_cf( ", 1))
-    assert edited != original
+    marker = "benchmark_input"
+    while marker in projection.refs or marker in projection.cells or marker in projection.spaces:
+        marker += "_"
+    setattr(projection, marker, 41)
     try:
-        cell.formula = edited
+        cell.formula = f"lambda: {marker} + 1"
         started = perf_counter()
         changed = build()
-        edit = millis(started)
-        assert type(changed.Projection)._mx_direct_reason == type(view.Projection)._mx_direct_reason
+        formula_edit = millis(started)
+        assert changed.Projection[key].result_cf() == 42
+        setattr(projection, marker, 51)
+        started = perf_counter()
+        changed_input = build()
+        input_edit = millis(started)
+        assert changed_input.Projection[key].result_cf() == 52
+        assert changed.Projection[key].result_cf() == 42
     finally:
         cell.formula = original
-    return view, {"first_ms": first, "reentry_ms": reentry, "edit_ms": edit}
+        delattr(projection, marker)
+    return view, {"first_ms": first, "reentry_ms": reentry,
+                  "formula_edit_ms": formula_edit, "input_edit_ms": input_edit}
 
 
 def coverage(view, key, two):
@@ -217,7 +238,7 @@ def empty_items(view, keys):
     return {"create_ms": elapsed, "traced_bytes": retained, "after_collect_bytes": collected}
 
 
-def cold_entries(path, slots, repeats):
+def cold_entries(path, slots, repeats, locked):
     """Time first use in interpreters with no benchmark helper imports."""
     code = """
 from contextlib import closing
@@ -229,7 +250,7 @@ import sys
 import tempfile
 import modelx as mx
 
-path, engine, slots = sys.argv[1:]
+path, engine, slots, *locked = sys.argv[1:]
 with closing(mx.read_model(path)) as source, tempfile.TemporaryDirectory() as folder:
     sys.path.insert(0, folder)
     assert 'modelx.export.fast' not in sys.modules
@@ -239,8 +260,7 @@ with closing(mx.read_model(path)) as source, tempfile.TemporaryDirectory() as fo
         with source.execution('fast', use_slots=slots == 'True'):
             elapsed = perf_counter() - started
     else:
-        source.export(Path(folder) / 'cold_package', use_slots=slots == 'True',
-                      locked_spaces=['Data'] if 'Data' in source.spaces else None)
+        source.export(Path(folder) / 'cold_package', use_slots=slots == 'True', locked_spaces=locked)
         importlib.import_module('cold_package')
         elapsed = perf_counter() - started
     print(json.dumps({'ms': elapsed * 1000, 'cst_before': before,
@@ -249,7 +269,8 @@ with closing(mx.read_model(path)) as source, tempfile.TemporaryDirectory() as fo
     samples = {"export": [], "direct": []}
     for i in range(repeats):
         for engine in list(samples)[::(-1 if i % 2 else 1)]:
-            raw = subprocess.check_output([sys.executable, "-c", code, str(path), engine, str(slots)])
+            raw = subprocess.check_output([sys.executable, "-c", code, str(path), engine,
+                                           str(slots), *locked])
             samples[engine].append(json.loads(raw))
     return samples
 
@@ -326,19 +347,25 @@ def pool_context(workers, mode):
 def run(product, args):
     with ExitStack() as stack:
         root = Path(stack.enter_context(TemporaryDirectory(dir=args.workdir)))
-        keys = stage(root, product, args.copies)
+        keys = stage(root, product, args.copies, args.catalog)
         incoming = input_digest(root)
-        cold = cold_entries(root / product, not args.unslotted, args.cold_repeats) if args.cold_repeats else {}
         started = perf_counter()
         source = stack.enter_context(closing(mx.read_model(root / product)))
         load = millis(started)
         first_hash, live = cold_report(source, keys[0], args.two_reports)
+        locked = sorted(s.split('.', 1)[1] for s in fast._shared_spaces(source))
+        cold = (cold_entries(root / product, not args.unslotted, args.cold_repeats, locked)
+                if args.cold_repeats else {})
         views, entries, first = {}, {}, {"live": live}
         full_hash = None
         for engine in args.engines:
             with closing(mx.read_model(root / product)) as loaded:
-                view, entries[engine] = setup(engine, loaded, root, not args.unslotted, stack)
+                view, entries[engine] = setup(engine, loaded, root, not args.unslotted, stack,
+                                              keys[0], locked)
             views[engine] = view
+            actual_locks = sorted(space_path(s).split('.', 1)[1] for s in view._mx_walk(skip_self=True)
+                                  if hasattr(s, "_mx_lock"))
+            assert actual_locks == locked, (engine, actual_locks, locked)
             digest, first[engine] = cold_report(view, keys[0], args.two_reports)
             assert digest == first_hash, (product, engine, "first point")
             digest, _ = batch(view, keys, args.two_reports, 1)
@@ -355,15 +382,15 @@ def run(product, args):
                 result, paths = coverage(probe, keys[0], args.two_reports)
                 assert checksum([result]) == first_hash
             del result, probe
-        wrappers = {engine: type(
-            vars(type(view.Projection))["result_cf"]).__module__
-            for engine, view in views.items()}
-        if "fast_c" in wrappers:
-            assert wrappers["fast_c"] == "modelx.export._fastcache", wrappers
+        wrappers = {engine: vars(type(view.Projection))["result_cf"]
+                    for engine, view in views.items()}
+        if "export_c" in wrappers:
+            assert uses_native(wrappers["export_c"]), wrappers
 
         for workers in args.workers:
             for mode in (["serial"] if workers == 1 else args.pools):
                 order = list(views)
+                random.Random(51).shuffle(order)
                 samples = {name: [] for name in order}
                 with pool_context(workers, mode) as pool:
                     for _ in range(args.repeats):
@@ -383,10 +410,10 @@ def run(product, args):
                     "read_ms": load, "setup": entries, "first_report": first,
                     "cold_entries": cold, "empty_items": empty, "input_sha256": incoming,
                     "revision": args.revision, "dirty": args.dirty,
-                    "direct_coverage": paths, "wrapper_modules": wrappers,
+                    "direct_coverage": paths, "locked_spaces": locked,
                     "median": medians, "samples": samples,
                     "python": platform.python_version(), "gil": args.gil,
-                    "native_control": "fast_c" in views, "slots": not args.unslotted,
+                    "native_control": "export_c" in views, "slots": not args.unslotted,
                     "pandas": pd.__version__, "numpy": np.__version__,
                     "lifelib": lifelib.__version__,
                     "cpus": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
@@ -398,6 +425,7 @@ def main():
     parser.add_argument("products", nargs="*", help=", ".join(PRODUCTS))
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--copies", type=int)
+    parser.add_argument("--catalog", action="store_true", help="use original lifelib product inputs")
     parser.add_argument("--cold-repeats", type=int, default=0, help="fresh interpreters per engine")
     parser.add_argument("--workers", type=int, nargs="+", default=[1])
     parser.add_argument("--pools", nargs="+", choices=["fresh", "reuse"], default=["fresh", "reuse"])
@@ -417,13 +445,18 @@ def main():
         parser.error("enable assertions and install lifelib==0.17.6")
     if min(args.repeats, *args.workers, args.copies if args.copies is not None else 1) < 1:
         parser.error("counts must be positive")
-    if set(args.products) - set(PRODUCTS):
+    args.catalog = ({row["name"]: row["keys"] for row in json.loads(REFERENCE.read_text())}
+                    if args.catalog else {})
+    if args.catalog and args.copies:
+        parser.error("--catalog uses the original policy rows")
+    available = tuple(args.catalog) or PRODUCTS
+    if set(args.products) - set(available):
         parser.error("unknown product")
     if args.gil and max(args.workers) > 1:
         parser.error("parallel scaling requires the GIL to be disabled")
-    if "fast_c" in args.engines and (args.unslotted or find_spec("modelx.export._fastcache") is None):
-        parser.error("fast_c requires slots and the historical native extension from commit 24de242")
-    for product in args.products or PRODUCTS:
+    if "export_c" in args.engines and (args.unslotted or find_spec("modelx.export._fastcache") is None):
+        parser.error("export_c requires slots and the historical native extension from commit 24de242")
+    for product in args.products or available:
         for row in run(product, args):
             print(json.dumps(row), flush=True)
 

@@ -575,3 +575,56 @@ def test_adapted_signatures_follow_export(tmp_path):
             assert inspect.signature(view.S.uncached) == inspect.signature(exported.uncached)
             assert view.S.cached(3, extra=8) == exported.cached(3, extra=8)
             assert view.S.uncached(3, extra=8) == exported.uncached(3, extra=8) == 11
+
+
+@pytest.mark.parametrize("slots", [True, False])
+def test_direct_cell_calls_adapted_cell_with_builtin_name(slots):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.new_cells("first", "lambda x: [x[0]]")
+        space.new_cells("max", "lambda x: first[x]")
+        space.new_cells("read", "lambda: max((1, 9))")
+        with model.execution("fast", use_slots=slots) as view:
+            assert view.S.read() is view.S.max((1, 9))
+            assert view.S.read() == [1]
+
+
+@pytest.mark.parametrize("formula, signature", [
+    ("lambda i, *, extra=2: None", "(i, *, extra=2)"),
+    ("lambda i, *extra: None", "(i, *extra)"),
+    ("lambda i, **extra: None", "(i, **extra)"),
+    ("def item(i: int = 5):\n    pass", "(i: int = 5)"),
+])
+def test_fast_space_signature(formula, signature):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S", formula=formula)
+        space.new_cells("read", "lambda: i")
+        with model.execution("fast") as view:
+            assert str(inspect.signature(view.S.__call__)) == signature
+            assert view.S(3).read() == 3
+
+
+@pytest.mark.parametrize("slots", [True, False])
+def test_space_defaults_are_created_per_snapshot(slots):
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S", formula="lambda i=iter((3, 7)): None")
+        space.new_cells("read", "lambda: next(i)", is_cached=False)
+        with model.execution("fast", use_slots=slots) as first:
+            with model.execution("fast", use_slots=slots) as second:
+                assert first.S().read() == second.S().read() == 3
+                assert first.S().read() == second.S().read() == 7
+                assert next(space.formula.func.__defaults__[0]) == 3
+
+
+def test_slot_overrides_and_bare_references_use_the_same_value():
+    with closing(mx.new_model()) as model:
+        space = model.new_space("S")
+        space.factor = 3
+        space.new_cells("read", "lambda: factor", is_cached=False)
+        with model.execution("fast") as view:
+            assert view.S.read() == 3
+            object.__setattr__(view.S, "factor", 7)
+            assert view.S.read() == view.S.factor == 7
+            object.__delattr__(view.S, "factor")
+            with pytest.raises(AttributeError, match="factor"):
+                view.S.read()
