@@ -108,7 +108,7 @@ def test_descriptor_collection():
     assert ref() is None
 
 
-def test_zero_recursion_and_recovery(sample, monkeypatch):
+def test_zero_recursion_and_recovery(sample, monkeypatch, bounded_python_recursion):
     base, _ = sample
     cls = type(base)
     monkeypatch.setattr(cls, "_f_zero", lambda p: p.zero())

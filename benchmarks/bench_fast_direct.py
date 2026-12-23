@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
 import gc
 import importlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -72,7 +73,10 @@ def setup(engine, source, root, slots, stack):
         if engine == "direct":
             with source.execution("fast", use_slots=slots) as view:
                 return view
-        return fast._build(source, slots, direct=False, native=engine == "fast_c")
+        descriptor = None
+        if engine == "fast_c":
+            from modelx.export._fastcache import cached as descriptor
+        return fast._build(source, slots, direct=False, cache_descriptor=descriptor)
 
     fast._MemoryTranslator._transform.cache_clear()
     if engine == "direct":
@@ -309,7 +313,7 @@ def main():
         parser.error("unknown product")
     if args.gil and max(args.workers) > 1:
         parser.error("parallel scaling requires the GIL to be disabled")
-    if "fast_c" in args.engines and (args.unslotted or fast._native_cache() is None):
+    if "fast_c" in args.engines and (args.unslotted or find_spec("modelx.export._fastcache") is None):
         parser.error("fast_c requires the native extension and slots")
     for product in args.products or PRODUCTS:
         for row in run(product, args):

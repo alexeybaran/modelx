@@ -113,7 +113,6 @@ def test_fresh_context_for_edits_and_repeated_calls():
 
 
 def test_fast_fallback_uses_python_cache():
-    from modelx.export.fast import _build, _native_cache
     with closing(mx.new_model()) as model:
         s = model.new_space("P", formula="lambda idx: None")
         s.new_cells("amount", "lambda t: t")
@@ -122,10 +121,6 @@ def test_fast_fallback_uses_python_cache():
             assert type(m.P)._mx_direct_reason == "Cells subscription"
             assert type(m.P).net_cf.__module__ == "modelx.export.fast"
             assert m.P[1].net_cf(2) == 3
-        if _native_cache() is not None:
-            control = _build(model, True, native=True)
-            assert type(type(control.P).net_cf).__module__ == "modelx.export._fastcache"
-            assert control.P[1].net_cf(2) == 3
 
 
 def test_fast_falls_back_when_formula_rebinds_self():
@@ -197,7 +192,7 @@ def read(t):
 
 
 @pytest.mark.parametrize("use_slots", [True, False])
-def test_direct_multi_argument_keys_and_recursive_failure(use_slots):
+def test_direct_multi_argument_keys_and_recursive_failure(use_slots, bounded_python_recursion):
     with closing(mx.new_model()) as model:
         p = model.new_space("P", formula="lambda i: None")
         p.ready = False
@@ -257,7 +252,7 @@ def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use
             float_first = item.value(x=1.0)
             assert float_first == [float] and item.positional() is float_first
             assert item.total(20) == 210
-            assert item.empty() is item.empty() is None
+            empty = item.empty
             assert item.uncached() is not item.uncached()
             with pytest.raises(TypeError):
                 item.amount(x=1, extra=3)
@@ -282,7 +277,8 @@ def test_fast_rebinds_original_code_and_collects_detached_items(monkeypatch, use
             assert fresh.amount() is not alias()
 
         assert alias() == [3, 2, int]
-        del item, alias, uncached
+        assert empty() is empty() is None
+        del item, alias, empty, uncached
         gc.collect()
         assert check() is None
         assert not p.itemspaces and not len(amount)

@@ -1,8 +1,21 @@
 from contextlib import contextmanager
+import sys
 
 import pytest
 
 from export_helpers import import_export
+
+
+@pytest.fixture
+def bounded_python_recursion():
+    # modelx raises the interpreter limit for its own depth-checked evaluator.
+    # Export-style calls use the Python stack directly.
+    previous = sys.getrecursionlimit()
+    sys.setrecursionlimit(200)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(previous)
 
 
 @pytest.fixture(scope="session", params=["export", "fast"])

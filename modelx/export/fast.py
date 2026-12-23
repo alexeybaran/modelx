@@ -19,17 +19,6 @@ from .exporter import (
     MODEL_VAR, SPACE_CLS_PREFIX, SPACE_MODULE, SPACE_PKG_PREFIX, normalize,
 )
 
-def _native_cache():
-    """Load the optional descriptor only for the translated native control."""
-    try:
-        from ._fastcache import cached
-    except ModuleNotFoundError as e:
-        if e.name != __package__ + "._fastcache":
-            raise
-        return None
-    return cached
-
-
 class _Model(_mx_sys.BaseModel):
     def _mx_load_io(self):
         # Inputs are assigned below after all generated objects exist.
@@ -139,7 +128,7 @@ def _direct_formulas(space, params):
     arities = {name: len(cell.formula.signature.parameters) for name, cell in cells.items()
                if cell.is_cached}
     bound_calls = set()
-    specs, bindings = {}, set()
+    specs, bindings, referenced = {}, set(), set()
     for name, cell in cells.items():
         formula = cell.formula
         f = formula.func
@@ -198,12 +187,15 @@ def _direct_formulas(space, params):
             return None, 'private global'
         facade_globals = globals_ & (names - cell_names)
         bindings.update(facade_globals)
+        referenced.update(globals_ & cell_names)
         specs[name] = _FormulaSpec(
             f.__code__, tuple(signature.parameters), f.__defaults__, f.__doc__, cell.is_cached,
             not (facade_globals - {'_self'}), bool(values & globals_))
     if not specs:
         return None, 'no formulas'
-    return (specs, frozenset(bindings), frozenset(bound_calls)), 'direct'
+    entries = frozenset(name for name, spec in specs.items()
+                        if spec.cached and name not in referenced and name not in bound_calls)
+    return (specs, frozenset(bindings), frozenset(bound_calls), entries), 'direct'
 
 
 class _FormulaBuiltins(dict):
@@ -416,6 +408,18 @@ def _direct_method(name, spec):
     return method
 
 
+class _EntryMethods(dict):
+    """Bind Cells reached only through the public Space methods on demand."""
+
+    __slots__ = ('bind',)
+
+    def __init__(self, bind):
+        self.bind = bind
+
+    def __missing__(self, name):
+        return self.setdefault(name, self.bind(name))
+
+
 def _bind_direct(obj):
     if not isinstance(obj, _DirectSpace):
         return
@@ -432,9 +436,11 @@ def _bind_direct(obj):
             namespace[name] = getattr(obj, name)
     lock = getattr(obj, '_mx_lock', None)
     isolate = lock is not None and _free_threaded()
-    exact_builtins = not isolate and cls._mx_bindings.issubset(namespace)
     evaluators = []
-    for name, spec in cls._mx_formulas.items():
+
+    def bind(name, exact_builtins):
+        nonlocal facade
+        spec = cls._mx_formulas[name]
         switchable = (exact_builtins and not spec.facade_lookup and spec.cached
                       and len(spec.params) <= 1)
         exact = spec.stable_globals or switchable
@@ -447,11 +453,29 @@ def _bind_direct(obj):
             formula, store = _direct_cache(formula, spec, lock, isolate)
             if switchable and not spec.stable_globals:
                 evaluators.append(store)
-        namespace[name] = formula
+        return formula
+
+    # Shared Spaces and free-threaded builds bind before publishing the ItemSpace.
+    entries = cls._mx_entries if lock is None and not _free_threaded() else ()
+    exact_builtins = not isolate and cls._mx_bindings.issubset(namespace)
+    for name in cls._mx_formulas:
+        if name not in entries:
+            namespace[name] = bind(name, exact_builtins)
     namespace['__builtins__'] = fallback
+
     methods = namespace
+    if entries:
+        def bind_entry(name):
+            try:
+                return bind(name, cls._mx_bindings.issubset(namespace))
+            finally:
+                namespace['__builtins__'] = fallback
+
+        methods = _EntryMethods(bind_entry)
+        methods.update((name, namespace[name]) for name in cls._mx_formulas if name not in entries)
     if cls._mx_bound_calls:
-        methods = {name: namespace[name] for name in cls._mx_formulas}
+        if methods is namespace:
+            methods = {name: namespace[name] for name in cls._mx_formulas}
         namespace.update((name, getattr(obj, name)) for name in cls._mx_bound_calls)
     obj._mx_namespace = namespace
     obj._mx_methods = methods
@@ -487,7 +511,7 @@ def _classes(parent, data, use_slots, locked, direct, reasons, native):
         cls._mx_cell_names = ns['_v_cells_names_' + normalize(name)]
         cls._mx_direct_reason = reasons.get(space.fullname, 'translated control')
         if space.fullname in direct:
-            cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls = direct[space.fullname]
+            cls._mx_formulas, cls._mx_bindings, cls._mx_bound_calls, cls._mx_entries = direct[space.fullname]
             for key, spec in cls._mx_formulas.items():
                 setattr(cls, key, _direct_method(key, spec))
             continue
@@ -508,14 +532,14 @@ def _classes(parent, data, use_slots, locked, direct, reasons, native):
     return SimpleNamespace(**ns)
 
 
-def _build(model, use_slots, *, direct=True, native=False):
+def _build(model, use_slots, *, direct=True, cache_descriptor=None):
     data = DataManager(model)
     plan, reasons = {}, {}
     if direct:
         _direct_plan(model, set(), plan, reasons)
     ns = {'__name__': __name__, '_mx_sys': _runtime, 'threading': threading,
           SPACE_MODULE: _classes(model, data, use_slots, _shared_spaces(model),
-                                 plan, reasons, _native_cache() if native else None)}
+                                 plan, reasons, cache_descriptor)}
     source = ModelTranslator(model, data, use_lock=True).class_defs
     exec(compile(source, '<modelx %s>' % model.name, 'exec'), ns)
     result = ns[SPACE_CLS_PREFIX + normalize(model.name)]()
