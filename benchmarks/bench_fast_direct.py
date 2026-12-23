@@ -4,6 +4,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
 import gc
+import hashlib
 import importlib
 from importlib.util import find_spec
 import json
@@ -12,10 +13,11 @@ from pathlib import Path
 import platform
 from statistics import median
 import sys
+import subprocess
+import tracemalloc
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import perf_counter
-from unittest.mock import patch
 
 import psutil
 
@@ -53,29 +55,36 @@ def reports(item, two):
     return (item.result_cf(), item.result_pols()) if two else (item.result_cf(),)
 
 
-class NativeControlTranslator(fast._MemoryTranslator):
-    @property
-    def class_defs(self):
-        source = super().class_defs
-        if not self.use_slots:
-            return source
+def add_native_control(source, root, locked):
+    """Install the optional descriptor before importing a benchmark package."""
+    from modelx.export.exporter import SPACE_CLS_PREFIX, SPACE_MODULE, SPACE_PKG_PREFIX, normalize
+
+    pending = [(source, root)]
+    while pending:
+        parent, folder = pending.pop()
         lines = ["from modelx.export._fastcache import cached as _native"]
-        for space in self.parent.spaces.values():
-            cls = fast.SPACE_CLS_PREFIX + fast.normalize(space.name)
-            shared = space.fullname in self.locked_spaces
+        for space in parent.spaces.values():
+            cls = SPACE_CLS_PREFIX + normalize(space.name)
             for name, cell in space.cells.items():
                 if cell.is_cached:
-                    attr = f"{cls}.{fast.normalize(name)}"
-                    lines.append(f"{attr} = _native({cls}, {attr}, {shared!r})")
-        return source + "\n" + "\n".join(lines)
+                    attr = f"{cls}.{normalize(name)}"
+                    lines.append(f"{attr} = _native({cls}, {attr}, {space.fullname in locked!r})")
+            if space.spaces:
+                pending.append((space, folder / (SPACE_PKG_PREFIX + space.name)))
+        if len(lines) > 1:
+            with (folder / (SPACE_MODULE + ".py")).open("a", encoding="utf-8") as f:
+                f.write("\n" + "\n".join(lines) + "\n")
 
 
 def setup(engine, source, root, slots, stack):
-    if engine == "export":
-        package = "_direct_bench_export"
+    if engine != "direct":
+        locked = ["Data"] if "Data" in source.spaces else []
+        package = "_direct_bench_" + engine
+        out = root / package
         started = perf_counter()
-        source.export(root / package, use_slots=slots,
-                      locked_spaces=["Data"] if "Data" in source.spaces else None)
+        source.export(out, use_slots=slots, locked_spaces=locked)
+        if engine == "fast_c":
+            add_native_control(source, out, fast.resolve_locked_spaces(source, locked))
         write = millis(started)
         sys.path.insert(0, str(root))
         stack.callback(sys.path.remove, str(root))
@@ -88,17 +97,13 @@ def setup(engine, source, root, slots, stack):
         return view, {"write_ms": write, "import_ms": load}
 
     def build():
-        if engine == "direct":
-            with source.execution("fast", use_slots=slots) as view:
-                return view
-        if engine == "fast_c":
-            with patch.object(fast, "_MemoryTranslator", NativeControlTranslator):
-                return fast._build(source, slots, direct=False)
-        return fast._build(source, slots, direct=False)
+        with source.execution("fast", use_slots=slots) as view:
+            return view
 
-    fast._MemoryTranslator._transform.cache_clear()
-    if engine == "direct":
-        fast._method_code.cache_clear()
+    fast._translated_source.cache_clear()
+    fast._lexical_facts.cache_clear()
+    fast._method_code.cache_clear()
+    fast._item_code.cache_clear()
     started = perf_counter()
     view = build()
     first = millis(started)
@@ -109,18 +114,17 @@ def setup(engine, source, root, slots, stack):
 
     cell = source.Projection.result_cf
     original = cell.formula.source
-    # Change the source text so the translation cache sees a genuine edit.
-    # Formulas are defs in the lifelib cases and a lambda in NestedFallback.
     edited = (original.replace("lambda:", "lambda :", 1) if original.startswith("lambda")
               else original.replace("result_cf(", "result_cf( ", 1))
-    cell.formula = edited
-    assert cell.formula.source != original
-    started = perf_counter()
-    changed = build()
-    edit = millis(started)
-    if engine == "direct":
+    assert edited != original
+    try:
+        cell.formula = edited
+        started = perf_counter()
+        changed = build()
+        edit = millis(started)
         assert type(changed.Projection)._mx_direct_reason == type(view.Projection)._mx_direct_reason
-    cell.formula = original
+    finally:
+        cell.formula = original
     return view, {"first_ms": first, "reentry_ms": reentry, "edit_ms": edit}
 
 
@@ -151,6 +155,7 @@ def coverage(view, key, two):
                                 for name in type(space)._mx_cell_names),
             "reason": type(space)._mx_direct_reason,
             "translated": type(space)._mx_translation_reasons,
+            "space_reason": type(space)._mx_space_reason,
         }
         for space in view._mx_walk(skip_self=True)
     }
@@ -184,6 +189,78 @@ def cold_report(view, key, two):
     expected_identity = all(a is b for a, b in zip(result, held))
     del view.Projection[key]
     return checksum([result]), {"first_ms": cold, "held_us": hit, "held_identity": expected_identity}
+
+
+def empty_items(view, keys):
+    """Measure registry construction separately from formula evaluation."""
+    space = view.Projection
+    gc.collect()
+    started = perf_counter()
+    for key in keys:
+        space[key]
+    elapsed = millis(started)
+    for key in keys:
+        del space[key]
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for key in keys:
+            space[key]
+        retained = tracemalloc.get_traced_memory()[0] - before
+        for key in keys:
+            del space[key]
+        gc.collect()
+        collected = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+    return {"create_ms": elapsed, "traced_bytes": retained, "after_collect_bytes": collected}
+
+
+def cold_entries(path, slots, repeats):
+    """Time first use in interpreters with no benchmark helper imports."""
+    code = """
+from contextlib import closing
+from pathlib import Path
+from time import perf_counter
+import importlib
+import json
+import sys
+import tempfile
+import modelx as mx
+
+path, engine, slots = sys.argv[1:]
+with closing(mx.read_model(path)) as source, tempfile.TemporaryDirectory() as folder:
+    sys.path.insert(0, folder)
+    assert 'modelx.export.fast' not in sys.modules
+    before = 'libcst' in sys.modules
+    started = perf_counter()
+    if engine == 'direct':
+        with source.execution('fast', use_slots=slots == 'True'):
+            elapsed = perf_counter() - started
+    else:
+        source.export(Path(folder) / 'cold_package', use_slots=slots == 'True',
+                      locked_spaces=['Data'] if 'Data' in source.spaces else None)
+        importlib.import_module('cold_package')
+        elapsed = perf_counter() - started
+    print(json.dumps({'ms': elapsed * 1000, 'cst_before': before,
+                      'cst_after': 'libcst' in sys.modules}))
+"""
+    samples = {"export": [], "direct": []}
+    for i in range(repeats):
+        for engine in list(samples)[::(-1 if i % 2 else 1)]:
+            raw = subprocess.check_output([sys.executable, "-c", code, str(path), engine, str(slots)])
+            samples[engine].append(json.loads(raw))
+    return samples
+
+
+def input_digest(root):
+    digest = hashlib.sha256()
+    for file in sorted(root.rglob('*')):
+        if file.is_file():
+            digest.update(file.relative_to(root).as_posix().encode())
+            digest.update(file.read_bytes())
+    return digest.hexdigest()
 
 
 def batch(view, keys, two, workers, reused_pool=None, memory=False):
@@ -250,6 +327,8 @@ def run(product, args):
     with ExitStack() as stack:
         root = Path(stack.enter_context(TemporaryDirectory(dir=args.workdir)))
         keys = stage(root, product, args.copies)
+        incoming = input_digest(root)
+        cold = cold_entries(root / product, not args.unslotted, args.cold_repeats) if args.cold_repeats else {}
         started = perf_counter()
         source = stack.enter_context(closing(mx.read_model(root / product)))
         load = millis(started)
@@ -257,7 +336,8 @@ def run(product, args):
         views, entries, first = {}, {}, {"live": live}
         full_hash = None
         for engine in args.engines:
-            view, entries[engine] = setup(engine, source, root, not args.unslotted, stack)
+            with closing(mx.read_model(root / product)) as loaded:
+                view, entries[engine] = setup(engine, loaded, root, not args.unslotted, stack)
             views[engine] = view
             digest, first[engine] = cold_report(view, keys[0], args.two_reports)
             assert digest == first_hash, (product, engine, "first point")
@@ -266,6 +346,7 @@ def run(product, args):
                 full_hash = digest
             assert digest == full_hash, (product, engine, "warm-up")
 
+        empty = {name: empty_items(view, keys) for name, view in views.items()}
         paths = {}
         if "direct" in views:
             # Profile an isolated first point so warmed shared Cells don't
@@ -300,6 +381,8 @@ def run(product, args):
                     "pool": mode, "reports": 2 if args.two_reports else 1,
                     "first_sha256": first_hash, "portfolio_sha256": full_hash,
                     "read_ms": load, "setup": entries, "first_report": first,
+                    "cold_entries": cold, "empty_items": empty, "input_sha256": incoming,
+                    "revision": args.revision, "dirty": args.dirty,
                     "direct_coverage": paths, "wrapper_modules": wrappers,
                     "median": medians, "samples": samples,
                     "python": platform.python_version(), "gil": args.gil,
@@ -315,15 +398,21 @@ def main():
     parser.add_argument("products", nargs="*", help=", ".join(PRODUCTS))
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--copies", type=int)
+    parser.add_argument("--cold-repeats", type=int, default=0, help="fresh interpreters per engine")
     parser.add_argument("--workers", type=int, nargs="+", default=[1])
     parser.add_argument("--pools", nargs="+", choices=["fresh", "reuse"], default=["fresh", "reuse"])
-    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=list(ENGINES))
+    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=["export", "direct"])
     parser.add_argument("--two-reports", action="store_true")
     parser.add_argument("--memory", action="store_true", help="sample process RSS every 10 ms")
     parser.add_argument("--unslotted", action="store_true")
     parser.add_argument("--workdir", type=Path)
     args = parser.parse_args()
     args.gil = gil_enabled()
+    repo = Path(__file__).resolve().parent.parent
+    args.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    args.dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo))
+    if args.cold_repeats < 0:
+        parser.error("cold repetitions must be nonnegative")
     if not __debug__ or lifelib.__version__ != "0.17.6":
         parser.error("enable assertions and install lifelib==0.17.6")
     if min(args.repeats, *args.workers, args.copies if args.copies is not None else 1) < 1:
@@ -333,7 +422,7 @@ def main():
     if args.gil and max(args.workers) > 1:
         parser.error("parallel scaling requires the GIL to be disabled")
     if "fast_c" in args.engines and (args.unslotted or find_spec("modelx.export._fastcache") is None):
-        parser.error("fast_c requires the native extension and slots")
+        parser.error("fast_c requires slots and the historical native extension from commit 24de242")
     for product in args.products or PRODUCTS:
         for row in run(product, args):
             print(json.dumps(row), flush=True)

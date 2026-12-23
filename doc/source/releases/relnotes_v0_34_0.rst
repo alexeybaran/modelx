@@ -19,8 +19,9 @@ Enhancements
 * :meth:`~modelx.core.model.Model.execution` builds a separate in-memory
   model with the export interface and slotted Spaces by default.
   Use ``with model.execution("fast") as fast:`` and call Cells on ``fast``.
-  Eligible Spaces bind the original formula code directly. Other Spaces
-  use translated formulas and Python cache wrappers.
+  Eligible Cells bind the original Python formula code directly. Other Cells
+  use scoped formula translation with the same Python caches. The in-memory
+  runtime creates ItemSpaces directly and prepares formulas on demand.
 
 * Tools can tell what a value is from the name of its class
   (:ref:`toolapi-kinds`). A tool first checks that
