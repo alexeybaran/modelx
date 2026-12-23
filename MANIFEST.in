@@ -2,9 +2,6 @@
 include LICENSE.txt
 include LICENSE.LESSER.txt
 
-# Keep native sources in sdists even when building the universal wheel.
-include modelx/export/_fastcache.c
-
 # Include the data files
 recursive-include data *
 
